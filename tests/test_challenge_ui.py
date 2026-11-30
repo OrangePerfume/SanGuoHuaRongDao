@@ -37,7 +37,7 @@ class ChallengePresentationTests(unittest.TestCase):
             invalid = ChallengeSpec('classic', 'time', 'beginner')
             ChallengeRecords(root, invalid).path.write_bytes(b'invalid')
             records = dict(read_challenge_overview(root))
-            self.assertEqual(len(records), 48)
+            self.assertEqual(len(records), 78)
             self.assertEqual(sum(bool(best) for best in records.values()), 1)
             self.assertEqual(records[spec]['steps'], 47)
             self.assertIsNone(records[invalid])

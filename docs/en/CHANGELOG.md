@@ -2,6 +2,15 @@
 
 # Changelog
 
+## V0.11.0 — 2026-11-29
+
+- Add dual challenges with simultaneous time and move caps, four difficulty levels per puzzle, and deadline precedence if the time cap is reached.
+- Add one no-regret challenge per puzzle without a time or move cap; pause, undo and solution hints remain disabled.
+- Rate successful time challenges at 3 stars within 50% of the cap and 2 within 75%; move and no-regret challenges earn 3 at the theoretical minimum and 2 within 120% of it (rounded up). Dual takes the lower rating. Other wins earn 1 star.
+- Preserve existing time and move rankings. Rank no-regret by moves first and dual by stars, moves and time in order. Derive ratings from valid best results without migrating old record files.
+- Add separate time and move progress indicators and low-budget warnings for dual challenges; show stars at settlement and in the overview for all 78 combinations.
+- Extend regression coverage of both constraints, no-regret, rating boundaries, legacy records and GUI integration while retaining security and quality gates.
+
 ## V0.10.0 — 2026-11-27
 
 - Add a separate challenge entry for time and move challenges across all six classic puzzles.

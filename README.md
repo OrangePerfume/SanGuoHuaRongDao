@@ -1,12 +1,12 @@
 [简体中文](README.md) · [繁體中文](docs/zh-TW/README.md) · [English](docs/en/README.md)
 
-# 三国华容道（V0.10.0）
+# 三国华容道（V0.11.0）
 
 [![Windows CI](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml/badge.svg)](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml) [![MIT License](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
 一款面向 **Windows 10 / 11** 的完全离线单机华容道游戏：保留经典「横刀立马」玩法，采用彩色木质棋盘与三国人物插画。怀旧的是玩法，而不是黑白屏幕。
 
-**版本：0.10.0**。新增限时挑战、步数挑战及四级难度。
+**版本：0.11.0**。新增双重挑战、无悔挑战与三星评价。
 
 设置中可调整赤壁背景压暗程度、动画速度和界面语言。棋盘右侧显示当前选中人物；多选可查看完整名称。右侧解题辅助卡片显示建议，使用独立清除按钮；玩法说明可展开或收起。
 
@@ -42,9 +42,15 @@
 - 挑战成绩按棋局、模式及难度分开保存，采用原子写入、严格数据校验与既有单写入者锁；异常成绩保留原文件并支持重试。
 - 挑战不保存进行中的进度，不影响经典模式存档、撤销历史及个人统计；返回经典模式可继续原棋局。
 - 新增挑战进度卡片、剩余量预警及独立结算窗口；使用固定结算快照，支持再次挑战及返回经典模式。
-- 新增全部 48 种挑战组合的成绩总览，区分未完成与读取异常。
+- 新增全部 78 种挑战组合的成绩总览，区分未完成与读取异常。
 - 保护进入挑战前的经典存档，支持保存失败重试与取消；只读挑战事先确认，损坏成绩经确认后独立备份。
 - 完成界面准备后开始计时，限制多选移动预览，区分成绩读写错误。
+- 新增双重挑战，同时限制时间与步数，六种棋局均提供四级难度；任一约束耗尽且未通关即失败，时限截止优先判定。
+- 新增无悔挑战，不设时间或步数上限，禁止暂停、撤销和解题提示；每种棋局一个独立组合。
+- 新增三星评价：限时用时不超过上限 50% 为三星、不超过 75% 为两星；步数和无悔以理论最短步数为三星、不超过最短步数的 120%（向上取整）为两星；双重取两项较低星级。其余成功为一星。
+- 保留限时与步数原有排名，无悔按步数优先，双重按星级、步数、用时依次排名；旧版最佳成绩无需迁移，星级由有效成绩动态计算。
+- 新增双重挑战的独立时间和步数进度条与预警；结算与成绩总览显示星级，覆盖全部 78 种挑战组合。
+
 
 ## 游戏规则
 
@@ -72,7 +78,7 @@
 
 ## 下载与运行
 
-从 [GitHub Releases](https://github.com/OrangePerfume/SanGuoHuaRongDao/releases) 下载与版本匹配的 `SanGuoHuaRongDao-v0.10.0-win-x64.zip`。完整解压后运行：
+从 [GitHub Releases](https://github.com/OrangePerfume/SanGuoHuaRongDao/releases) 下载与版本匹配的 `SanGuoHuaRongDao-v0.11.0-win-x64.zip`。完整解压后运行：
 
 `SanGuoHuaRongDao.exe`
 

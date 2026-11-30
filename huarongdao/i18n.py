@@ -18,6 +18,11 @@ HELP_IDS = ('click', 'group', 'hint', 'keyboard', 'shortcuts', 'steps', 'speed')
 
 STRINGS: dict[str, dict[str, str]] = {
     'zh-CN': {
+        'challenge_dual': '双重挑战',
+        'challenge_no_regret': '无悔挑战',
+        'challenge_unrestricted': '无限制',
+        'challenge_rating': '{stars}（{count}/3 星）',
+        'challenge_star_rules': '三星：限时用时不超过上限 50%，两星不超过 75%；步数及无悔三星为最短步数、两星不超过最短步数的 120%（向上取整）；双重取两项较低星级。其余成功为一星。',
         'challenge_title': '挑战模式',
         'challenge_return': '返回经典模式',
         'challenge_mode': '模式',
@@ -192,6 +197,11 @@ STRINGS: dict[str, dict[str, str]] = {
         'piece_soldier_tile': '兵',
     },
     'zh-TW': {
+        'challenge_dual': '雙重挑戰',
+        'challenge_no_regret': '無悔挑戰',
+        'challenge_unrestricted': '無限制',
+        'challenge_rating': '{stars}（{count}/3 星）',
+        'challenge_star_rules': '三星：限時用時不超過上限 50%，兩星不超過 75%；步數及無悔三星為最短步數、兩星不超過最短步數的 120%（無條件進位）；雙重取兩項較低星級。其餘成功為一星。',
         'challenge_title': '挑戰模式',
         'challenge_return': '返回經典模式',
         'challenge_mode': '模式',
@@ -366,6 +376,11 @@ STRINGS: dict[str, dict[str, str]] = {
         'piece_soldier_tile': '兵',
     },
     'en': {
+        'challenge_dual': 'Dual challenge',
+        'challenge_no_regret': 'No-regret challenge',
+        'challenge_unrestricted': 'No limit',
+        'challenge_rating': '{stars} ({count}/3 stars)',
+        'challenge_star_rules': 'Time: 3 stars within 50%, 2 within 75% of the cap. Moves and no-regret: 3 at the minimum, 2 within 120% of it (rounded up). Dual takes the lower rating. Other wins earn 1 star.',
         'challenge_title': 'Challenges',
         'challenge_return': 'Return to Classic',
         'challenge_mode': 'Mode',

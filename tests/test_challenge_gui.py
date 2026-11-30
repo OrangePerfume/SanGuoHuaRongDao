@@ -232,3 +232,42 @@ class ChallengeGuiTests(unittest.TestCase):
                 if win.challenge is not None:
                     win._leave_challenge()
                 win.close()
+
+    def test_dual_and_no_regret_widgets_and_rating(self):
+        from huarongdao.gui import MainWindow
+        from PySide6.QtWidgets import QLabel
+        with TemporaryDirectory() as td:
+            win = MainWindow()
+            try:
+                win.enable_progress(Path(td))
+                clock = Clock()
+                spec = ChallengeSpec('first_arrival', 'dual', 'extreme')
+                self.assertTrue(win._start_challenge(spec, clock))
+                self.assertEqual(win.challenge_bar.maximum(), spec.time_limit)
+                self.assertEqual(win.challenge_second_bar.maximum(), spec.step_limit)
+                self.assertFalse(win.challenge_second_bar.isHidden())
+                self.assertEqual(win.board.challenge_budget, spec.step_limit)
+                for move in shortest_path(win.game.positions):
+                    index = index_for_solver_move(win.game.positions, move)
+                    win._make_move(index, move.target % 4 - move.source % 4,
+                                   move.target // 4 - move.source // 4, 1)
+                self.assertEqual(win.challenge.status, 'success')
+                self.assertEqual(win.challenge_second_bar.value(), 0)
+                win.board._motion.complete()
+                win._show_challenge_result()
+                self.assertIsNotNone(win._challenge_dialog)
+                self.assertTrue(any('★★★' in label.text() for label in win._challenge_dialog.findChildren(QLabel)))
+                win._leave_challenge()
+                self.assertTrue(win._start_challenge(ChallengeSpec('first_arrival', 'no_regret', 'standard'), clock))
+                self.assertIsNone(win.board.challenge_budget)
+                self.assertTrue(win.challenge_bar.isHidden())
+                self.assertTrue(win.challenge_second_bar.isHidden())
+                clock.now += 10000
+                win._update_stats()
+                self.assertEqual(win.challenge.status, 'active')
+                self.assertFalse(win.undo_button.isEnabled())
+                self.assertFalse(win.hint_button.isEnabled())
+            finally:
+                if win.challenge is not None:
+                    win._leave_challenge()
+                win.close()
