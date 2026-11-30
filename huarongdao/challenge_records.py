@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from .challenge import ChallengeSession, ChallengeSpec, ChallengeStatus
+from .challenge import ChallengeSession, ChallengeSpec, ChallengeStatus, stars_for
 from .core import won
 from .puzzles import PUZZLES
 
@@ -47,8 +47,8 @@ class ChallengeRecords:
         steps, ms = data.get('steps'), data.get('milliseconds')
         if (type(steps) is not int or not PUZZLES[self.spec.puzzle].minimum_steps <= steps <= MAX_STEPS
                 or type(ms) is not int or not 0 <= ms <= MAX_MS
-                or (self.spec.mode == 'steps' and steps > self.spec.limit)
-                or (self.spec.mode == 'time' and ms >= self.spec.limit * 1000)):
+                or (self.spec.step_limit is not None and steps > self.spec.step_limit)
+                or (self.spec.time_limit is not None and ms >= self.spec.time_limit * 1000)):
             raise InvalidChallengeRecord('Invalid challenge result')
         return {'steps': steps, 'milliseconds': ms}
 
@@ -65,8 +65,10 @@ class ChallengeRecords:
         except (ValueError, UnicodeError, RecursionError) as exc:
             raise InvalidChallengeRecord('Invalid challenge record') from exc
 
-    def _rank(self, result: dict[str, int]) -> tuple[int, int]:
+    def _rank(self, result: dict[str, int]) -> tuple[int, ...]:
         steps, ms = result['steps'], result['milliseconds']
+        if self.spec.mode == 'dual':
+            return (-stars_for(self.spec, steps, ms), steps, ms)
         return (ms, steps) if self.spec.mode == 'time' else (steps, ms)
 
     def save_success(self, session: ChallengeSession) -> bool:

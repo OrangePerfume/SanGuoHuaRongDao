@@ -10,12 +10,27 @@ from .core import BOARD_H, PIECES, shifted_group, won
 from .model import GameModel
 from .puzzles import DEFAULT_PUZZLE, PUZZLES
 
+# Legacy modes remain the V0.10 UI contract until the new UI is integrated.
 MODES = ('time', 'steps')
+AVAILABLE_MODES = (*MODES, 'dual', 'no_regret')
 DIFFICULTIES = ('beginner', 'standard', 'expert', 'extreme')
 RULE_VERSION = 1
 STEP_RATIOS = ((2, 1), (3, 2), (6, 5), (1, 1))
 CLASSIC_SECONDS = (900, 600, 300, 180)
 _NS = 1_000_000_000
+
+
+def difficulties_for(mode: str) -> tuple[str, ...]:
+    if mode not in AVAILABLE_MODES:
+        raise ValueError('Invalid challenge mode')
+    return ('standard',) if mode == 'no_regret' else DIFFICULTIES
+
+
+def challenge_specs():
+    for puzzle in PUZZLES:
+        for mode in AVAILABLE_MODES:
+            for difficulty in difficulties_for(mode):
+                yield ChallengeSpec(puzzle, mode, difficulty)
 
 
 class ChallengeStatus(StrEnum):
@@ -35,29 +50,29 @@ class ChallengeSpec:
 
     def __post_init__(self):
         if (not isinstance(self.puzzle, str) or self.puzzle not in PUZZLES
-                or self.mode not in MODES or self.difficulty not in DIFFICULTIES
+                or self.mode not in AVAILABLE_MODES or self.difficulty not in difficulties_for(self.mode)
                 or type(self.rule_version) is not int or self.rule_version != RULE_VERSION):
             raise ValueError('Invalid challenge')
 
     @property
     def step_limit(self) -> int | None:
-        if self.mode != 'steps':
+        if self.mode not in ('steps', 'dual'):
             return None
         n, d = STEP_RATIOS[DIFFICULTIES.index(self.difficulty)]
         return (PUZZLES[self.puzzle].minimum_steps * n + d - 1) // d
 
     @property
     def time_limit(self) -> int | None:
-        if self.mode != 'time':
+        if self.mode not in ('time', 'dual'):
             return None
         base = PUZZLES[DEFAULT_PUZZLE].minimum_steps * 15
         scaled = CLASSIC_SECONDS[DIFFICULTIES.index(self.difficulty)] * PUZZLES[self.puzzle].minimum_steps
         return max(60, ((scaled + base - 1) // base) * 15)
 
     @property
-    def limit(self) -> int:
+    def limit(self) -> int | None:
         # Retain the existing single-constraint GUI interface.
-        return self.step_limit if self.mode == 'steps' else self.time_limit
+        return self.step_limit if self.step_limit is not None else self.time_limit
 
 
 @dataclass(frozen=True)
@@ -67,6 +82,25 @@ class ChallengeResult:
     steps: int
     milliseconds: int
     positions: tuple[int, ...]
+
+
+def stars_for(spec: ChallengeSpec, steps: int, milliseconds: int) -> int:
+    """Derive a rating from a valid successful result, not an editable field.
+
+    Time: 3 <= 50%, 2 <= 75% of the time cap. Move efficiency:
+    3 at theoretical minimum, 2 within 120%. Dual requires both.
+    """
+    minimum = PUZZLES[spec.puzzle].minimum_steps
+    if (type(steps) is not int or steps < minimum or type(milliseconds) is not int
+            or milliseconds < 0 or (spec.step_limit is not None and steps > spec.step_limit)
+            or (spec.time_limit is not None and milliseconds >= spec.time_limit * 1000)):
+        return 0
+    move_stars = 3 if steps == minimum else 2 if steps <= (minimum * 6 + 4) // 5 else 1
+    if spec.time_limit is None:
+        return move_stars
+    cap = spec.time_limit * 1000
+    time_stars = 3 if milliseconds * 2 <= cap else 2 if milliseconds * 4 <= cap * 3 else 1
+    return min(move_stars, time_stars) if spec.mode == 'dual' else time_stars
 
 
 class ChallengeSession:
@@ -116,14 +150,22 @@ class ChallengeSession:
         return (self._sample() - self._start) / _NS
 
     @property
-    def remaining(self) -> int:
-        if self.spec.step_limit is not None:
-            return max(0, self.spec.step_limit - self._steps)
-        if self._result is not None:
-            elapsed_ns = self._result.milliseconds * 1_000_000
-        else:
-            elapsed_ns = self._sample() - self._start
-        return max(0, (self.spec.time_limit * _NS - elapsed_ns + _NS - 1) // _NS)
+    def remaining_steps(self) -> int | None:
+        limit = self.spec.step_limit
+        return None if limit is None else max(0, limit - self._steps)
+
+    @property
+    def remaining_time(self) -> int | None:
+        limit = self.spec.time_limit
+        if limit is None:
+            return None
+        elapsed_ns = (self._result.milliseconds * 1_000_000 if self._result is not None
+                      else self._sample() - self._start)
+        return max(0, (limit * _NS - elapsed_ns + _NS - 1) // _NS)
+
+    @property
+    def remaining(self) -> int | None:
+        return self.remaining_steps if self.spec.step_limit is not None else self.remaining_time
 
     def _finish(self, status: ChallengeStatus, now: int) -> None:
         if self._result is None:
@@ -171,7 +213,7 @@ class ChallengeSession:
         for _ in range(min(count, BOARD_H)):
             if self.poll() != ChallengeStatus.ACTIVE:
                 break
-            if self.spec.step_limit is not None and self.remaining < len(indices):
+            if self.spec.step_limit is not None and self.remaining_steps < len(indices):
                 break
             after = shifted_group(self._positions, indices, dx, dy)
             if after is None:
