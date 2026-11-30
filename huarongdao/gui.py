@@ -24,7 +24,7 @@ from . import __version__
 from .core import (BOARD_W, BOARD_H, PIECES, display_hint_rectangles,
                    occupied_by, shifted_group, target_for_click, destination_footprints)
 from .model import GameModel
-from .challenge import ChallengeSession, ChallengeSpec, MODES, DIFFICULTIES
+from .challenge import ChallengeSession, ChallengeSpec, AVAILABLE_MODES, difficulties_for, stars_for
 from .challenge_records import ChallengeRecords, InvalidChallengeRecord
 from .challenge_ui import PreparationClock, archive_invalid_record, read_challenge_overview
 from .hint import NextMove, next_move, format_hint
@@ -1039,6 +1039,16 @@ class MainWindow(QMainWindow):
         self.challenge_bar.setTextVisible(False)
         self.challenge_bar.setFixedHeight(9)
         challenge_layout.addWidget(self.challenge_bar)
+        self.challenge_second_remaining = QLabel(self.challenge_panel)
+        self.challenge_second_remaining.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.challenge_second_remaining.setFont(font(18, True))
+        challenge_layout.addWidget(self.challenge_second_remaining)
+        self.challenge_second_bar = QProgressBar(self.challenge_panel)
+        self.challenge_second_bar.setTextVisible(False)
+        self.challenge_second_bar.setFixedHeight(9)
+        challenge_layout.addWidget(self.challenge_second_bar)
+        self.challenge_second_remaining.hide()
+        self.challenge_second_bar.hide()
         self.challenge_summary = dark_button('', '#79532E', self.challenge_panel)
         self.challenge_summary.clicked.connect(self._show_challenge_result)
         challenge_layout.addWidget(self.challenge_summary)
@@ -1393,9 +1403,9 @@ class MainWindow(QMainWindow):
         for key in PUZZLES:
             puzzle.addItem(t('puzzle_' + key), key)
         puzzle.setCurrentIndex(puzzle.findData(self.game.puzzle_id))
-        for key in MODES:
+        for key in AVAILABLE_MODES:
             mode.addItem(t('challenge_' + key), key)
-        for key in DIFFICULTIES:
+        for key in difficulties_for(mode.currentData()):
             difficulty.addItem(t('challenge_' + key), key)
         difficulty.setCurrentIndex(1)
         for key, widget in (('puzzle_button', puzzle), ('challenge_mode', mode), ('challenge_difficulty', difficulty)):
@@ -1408,17 +1418,26 @@ class MainWindow(QMainWindow):
             return ChallengeSpec(puzzle.currentData(), mode.currentData(), difficulty.currentData())
         def update_details(_index=0):
             spec = chosen()
-            limit = self._challenge_time(spec.limit) if spec.mode == 'time' else str(spec.limit)
-            text = t('challenge_limit_' + spec.mode, limit=limit) + '\n' + t('challenge_rules')
+            text = '\n'.join(self._challenge_limits(spec) + [t('challenge_rules'), t('challenge_star_rules')])
             try:
                 best = ChallengeRecords(self.record_directory, spec).load()
             except (OSError, ValueError):
                 text += '\n' + t('challenge_read_error')
             else:
                 if best:
-                    text += '\n' + self._challenge_best_text(best)
+                    text += '\n' + self._challenge_best_text(best, spec)
             details.setText(text)
-        for combo in (puzzle, mode, difficulty):
+        def update_mode(_index=0):
+            selected = difficulty.currentData()
+            with QSignalBlocker(difficulty):
+                difficulty.clear()
+                for key in difficulties_for(mode.currentData()):
+                    difficulty.addItem(t('challenge_unrestricted' if mode.currentData() == 'no_regret' else 'challenge_' + key), key)
+                index = difficulty.findData(selected)
+                difficulty.setCurrentIndex(index if index >= 0 else max(0, difficulty.findData('standard')))
+            update_details()
+        mode.currentIndexChanged.connect(update_mode)
+        for combo in (puzzle, difficulty):
             combo.currentIndexChanged.connect(update_details)
         update_details()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dialog)
@@ -1529,10 +1548,37 @@ class MainWindow(QMainWindow):
         self._refresh_puzzle_labels()
         self._refresh_save_status()
 
-    def _challenge_best_text(self, best: dict) -> str:
+    def _challenge_limits(self, spec):
+        t = lambda key, **kw: tr(self.language, key, **kw)
+        lines = []
+        if spec.time_limit is not None:
+            lines.append(t('challenge_limit_time', limit=self._challenge_time(spec.time_limit)))
+        if spec.step_limit is not None:
+            lines.append(t('challenge_limit_steps', limit=spec.step_limit))
+        return lines or [t('challenge_unrestricted')]
+
+    def _challenge_rating(self, spec, steps, ms):
+        stars = stars_for(spec, steps, ms)
+        return tr(self.language, 'challenge_rating', stars='★' * stars + '☆' * (3-stars), count=stars)
+
+    def _challenge_best_text(self, best: dict, spec=None) -> str:
         ms = best['milliseconds']
-        return tr(self.language, 'challenge_best', steps=best['steps'],
+        text = tr(self.language, 'challenge_best', steps=best['steps'],
                   time=f'{self._challenge_time(ms//1000)}.{ms%1000:03}')
+        return text + '\n' + self._challenge_rating(spec, best['steps'], ms) if spec is not None else text
+
+    def _challenge_meter(self, label, bar, value, remaining, limit):
+        label.setText(value)
+        bar.setVisible(limit is not None)
+        warning = limit is not None and remaining * 5 <= limit
+        color = '#963C2D' if warning else '#396751'
+        if bar.property('warning') != warning:
+            bar.setProperty('warning', warning)
+            label.setStyleSheet(f'color:{color};background:transparent;')
+            bar.setStyleSheet(f'QProgressBar {{background:#DDC7A3;border:0;border-radius:4px;}} QProgressBar::chunk {{background:{color};border-radius:4px;}}')
+        if limit is not None:
+            bar.setRange(0, limit)
+            bar.setValue(remaining)
 
     def _retry_challenge_record(self) -> None:
         if self.challenge is None or self.challenge.status != 'success' or self._challenge_readonly:
@@ -1595,7 +1641,7 @@ class MainWindow(QMainWindow):
         snapshot = session.result
         if status == 'success' and not self._challenge_saved and not self._challenge_error:
             self._save_challenge_result()
-        self.board.challenge_budget = session.remaining if session.spec.mode == 'steps' else None
+        self.board.challenge_budget = session.remaining_steps
         if snapshot is not None:
             if self.board._selected:
                 self.board.clear_selection()
@@ -1609,10 +1655,13 @@ class MainWindow(QMainWindow):
         elapsed = snapshot.milliseconds // 1000 if snapshot is not None else int(session.elapsed)
         self.steps_label.setText(str(steps))
         self.time_label.setText(self._challenge_time(elapsed))
-        remaining = session.remaining
-        value = self._challenge_time(remaining) if session.spec.mode == 'time' else str(remaining)
-        text = t('challenge_' + session.spec.mode) + ' · ' + t('challenge_' + session.spec.difficulty)
-        text += '\n' + t('challenge_remaining_' + session.spec.mode, remaining=value)
+        spec = session.spec
+        remaining_time, remaining_steps = session.remaining_time, session.remaining_steps
+        text = t('challenge_' + spec.mode) + ' · ' + t('challenge_unrestricted' if spec.mode == 'no_regret' else 'challenge_' + spec.difficulty)
+        if remaining_time is not None:
+            text += '\n' + t('challenge_remaining_time', remaining=self._challenge_time(remaining_time))
+        if remaining_steps is not None:
+            text += '\n' + t('challenge_remaining_steps', remaining=remaining_steps)
         text += '\n' + t('challenge_' + status)
         if self._challenge_readonly:
             text += '\n' + t('challenge_readonly')
@@ -1622,17 +1671,23 @@ class MainWindow(QMainWindow):
             text += '\n' + t('challenge_write_error')
         self.challenge_retry.setVisible(status == 'success' and self._challenge_error and not self._challenge_readonly)
         self.challenge_status.setText(text)
-        self.challenge_remaining.setText(value)
-        warning = remaining * 5 <= session.spec.limit
-        color = '#963C2D' if warning else '#396751'
-        if self.challenge_bar.property('warning') != warning:
-            self.challenge_bar.setProperty('warning', warning)
-            self.challenge_remaining.setStyleSheet(f'color:{color};background:transparent;')
-            self.challenge_bar.setStyleSheet(f'QProgressBar {{background:#DDC7A3;border:0;border-radius:4px;}} QProgressBar::chunk {{background:{color};border-radius:4px;}}')
-        self.challenge_bar.setRange(0, session.spec.limit)
-        self.challenge_bar.setValue(remaining)
+        if remaining_time is not None:
+            self._challenge_meter(self.challenge_remaining, self.challenge_bar,
+                                  self._challenge_time(remaining_time), remaining_time, spec.time_limit)
+        elif remaining_steps is not None:
+            self._challenge_meter(self.challenge_remaining, self.challenge_bar,
+                                  str(remaining_steps), remaining_steps, spec.step_limit)
+        else:
+            self._challenge_meter(self.challenge_remaining, self.challenge_bar,
+                                  t('challenge_unrestricted'), None, None)
+        dual = spec.mode == 'dual'
+        self.challenge_second_remaining.setVisible(dual)
+        self.challenge_second_bar.setVisible(dual)
+        if dual:
+            self._challenge_meter(self.challenge_second_remaining, self.challenge_second_bar,
+                                  str(remaining_steps), remaining_steps, spec.step_limit)
         self.challenge_summary.setVisible(snapshot is not None)
-        self.best_label.setText(self._challenge_best_text(self._challenge_best) if self._challenge_best else t('challenge_no_best'))
+        self.best_label.setText(self._challenge_best_text(self._challenge_best, spec) if self._challenge_best else t('challenge_no_best'))
         self._queue_challenge_result()
 
     def _close_challenge_dialog(self):
@@ -1669,10 +1724,16 @@ class MainWindow(QMainWindow):
         heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(heading)
         ms = snapshot.milliseconds
-        details = [t('puzzle_' + snapshot.spec.puzzle), t('challenge_' + snapshot.spec.mode) + ' · ' + t('challenge_' + snapshot.spec.difficulty),
+        details = [t('puzzle_' + snapshot.spec.puzzle), t('challenge_' + snapshot.spec.mode) + ' · ' + t('challenge_unrestricted' if snapshot.spec.mode == 'no_regret' else 'challenge_' + snapshot.spec.difficulty),
                    t('challenge_result', steps=snapshot.steps, time=f'{self._challenge_time(ms//1000)}.{ms%1000:03}'),
-                   t('challenge_limit_' + snapshot.spec.mode, limit=self._challenge_time(snapshot.spec.limit) if snapshot.spec.mode == 'time' else str(snapshot.spec.limit)),
+                   *self._challenge_limits(snapshot.spec),
                    t('challenge_minimum', steps=PUZZLES[snapshot.spec.puzzle].minimum_steps)]
+        if snapshot.status == 'success':
+            rating = QLabel(self._challenge_rating(snapshot.spec, snapshot.steps, ms))
+            rating.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            rating.setFont(font(19, True))
+            rating.setStyleSheet('color:#9B702B;')
+            layout.addWidget(rating)
         if self._challenge_new_best:
             details.append(t('win_new_best'))
             old = self._challenge_previous_best
@@ -1742,8 +1803,8 @@ class MainWindow(QMainWindow):
         table.verticalHeader().hide()
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         for row, (spec, best) in enumerate(records):
-            values = [t('puzzle_' + spec.puzzle), t('challenge_' + spec.mode), t('challenge_' + spec.difficulty),
-                      self._challenge_best_text(best) if best else t('challenge_read_error' if best is None else 'challenge_no_best')]
+            values = [t('puzzle_' + spec.puzzle), t('challenge_' + spec.mode), t('challenge_unrestricted' if spec.mode == 'no_regret' else 'challenge_' + spec.difficulty),
+                      self._challenge_best_text(best, spec) if best else t('challenge_read_error' if best is None else 'challenge_no_best')]
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setToolTip(value)

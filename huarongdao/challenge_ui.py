@@ -6,9 +6,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from .challenge import ChallengeSpec, DIFFICULTIES, MODES
+from .challenge import challenge_specs
 from .challenge_records import ChallengeRecords, InvalidChallengeRecord
-from .puzzles import PUZZLES
 
 
 class PreparationClock:
@@ -44,13 +43,10 @@ def archive_invalid_record(store: ChallengeRecords) -> Path | None:
 def read_challenge_overview(directory):
     """Read only known combinations; distinguish missing from unreadable records."""
     result = []
-    for puzzle in PUZZLES:
-        for mode in MODES:
-            for difficulty in DIFFICULTIES:
-                spec = ChallengeSpec(puzzle, mode, difficulty)
-                try:
-                    best = ChallengeRecords(directory, spec).load()
-                except (OSError, ValueError):
-                    best = None
-                result.append((spec, best))
+    for spec in challenge_specs():
+        try:
+            best = ChallengeRecords(directory, spec).load()
+        except (OSError, ValueError):
+            best = None
+        result.append((spec, best))
     return result

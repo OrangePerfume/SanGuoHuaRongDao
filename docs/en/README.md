@@ -1,12 +1,12 @@
 [简体中文](../../README.md) · [繁體中文](../../docs/zh-TW/README.md) · [English](../../docs/en/README.md)
 
-# Three Kingdoms Klotski (V0.10.0)
+# Three Kingdoms Klotski (V0.11.0)
 
 [![Windows CI](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml/badge.svg)](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml) [![MIT License](https://img.shields.io/badge/license-MIT-yellow.svg)](../../LICENSE)
 
 A fully offline sliding-block puzzle for **Windows 10 / 11**, featuring the classic *Heng Dao Li Ma* layout, a richly colored wooden board, and Three Kingdoms character illustrations. It brings back the **gameplay**, not the monochrome display.
 
-**Version: 0.10.0.** Time and move challenges with four difficulty levels.
+**Version: 0.11.0.** Dual and no-regret challenges with star ratings.
 
 Settings controls background dimming, animation speed and language. The selection plaque is beside the board; multi-selection retains full names. The hint card displays recommendations and has a separate clear button. Gameplay instructions can be expanded or collapsed.
 
@@ -42,9 +42,14 @@ If saving fails on exit, retry, exit without saving, or cancel. After explicit c
 - Store results by puzzle, mode and difficulty with atomic writes, bounded validation and the existing single-writer lock; preserve invalid files and support retries.
 - Active challenges are not resumable and never modify classic saves, undo history or personal statistics. Return to the preserved classic game.
 - Add a challenge progress card, low-budget warning and separate result dialog using immutable results, with retry and return actions.
-- Add a record overview for all 48 combinations, distinguishing missing and unreadable records.
+- Add a record overview for all 78 combinations, distinguishing missing and unreadable records.
 - Protect classic saves before entering challenges with retry and cancel options; confirm read-only play and archive invalid records only with consent.
 - Start timing after interface preparation, constrain group-move previews and distinguish record read and write errors.
+- Add dual challenges with simultaneous time and move caps, four difficulty levels per puzzle, and deadline precedence if the time cap is reached.
+- Add one no-regret challenge per puzzle without a time or move cap; pause, undo and solution hints remain disabled.
+- Rate successful time challenges at 3 stars within 50% of the cap and 2 within 75%; move and no-regret challenges earn 3 at the theoretical minimum and 2 within 120% of it (rounded up). Dual takes the lower rating. Other wins earn 1 star.
+- Preserve existing time and move rankings. Rank no-regret by moves first and dual by stars, moves and time in order. Derive ratings from valid best results without migrating old record files.
+- Add separate time and move progress indicators and low-budget warnings for dual challenges; show stars at settlement and in the overview for all 78 combinations.
 
 
 ## Rules
@@ -73,7 +78,7 @@ If saving fails on exit, retry, exit without saving, or cancel. After explicit c
 
 ## Download and run
 
-Download the version-matched `SanGuoHuaRongDao-v0.10.0-win-x64.zip` from [GitHub Releases](https://github.com/OrangePerfume/SanGuoHuaRongDao/releases). Extract the entire ZIP, then run:
+Download the version-matched `SanGuoHuaRongDao-v0.11.0-win-x64.zip` from [GitHub Releases](https://github.com/OrangePerfume/SanGuoHuaRongDao/releases). Extract the entire ZIP, then run:
 
 `SanGuoHuaRongDao.exe`
 
