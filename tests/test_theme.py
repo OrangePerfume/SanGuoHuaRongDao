@@ -4,13 +4,20 @@ import importlib.util
 import unittest
 from unittest.mock import patch
 from PIL import Image
-from huarongdao.theme import board_layout, plaque_geometry, normalize_dimming
+from huarongdao.theme import board_layout, plaque_geometry, normalize_dimming, normalize_board_opacity
 from huarongdao.i18n import LANGUAGES, tr, selected_names
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class ThemeTests(unittest.TestCase):
+    def test_board_opacity_preferences(self):
+        for value, expected in ((None,100), ('bad',100), ('55',55), (-20,0), (180,100), (0,0), (100,100)):
+            self.assertEqual(normalize_board_opacity(value), expected)
+        for language, _ in LANGUAGES:
+            self.assertTrue(tr(language, 'board_opacity'))
+            self.assertTrue(tr(language, 'board_opacity_help'))
+
     def test_scene_resource_is_valid_and_independent(self):
         with Image.open(ROOT / 'huarongdao/assets/red_cliffs.jpg') as image:
             self.assertGreaterEqual(image.width, 1200)
@@ -60,6 +67,31 @@ class ThemeGuiTests(unittest.TestCase):
     def setUpClass(cls):
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_about_project_link_uses_theme_text_color(self):
+        from PySide6.QtGui import QColor, QTextDocument
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QDialog, QLabel
+        from huarongdao.gui import MainWindow
+        win = MainWindow()
+        def inspect(dialog):
+            label = dialog.findChild(QLabel, 'aboutProjectLink')
+            self.assertIsNotNone(label)
+            self.assertTrue(label.openExternalLinks())
+            self.assertTrue(label.textInteractionFlags() & Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
+            doc = QTextDocument()
+            doc.setHtml(label.text())
+            fmt = doc.begin().begin().fragment().charFormat()
+            self.assertTrue(fmt.isAnchor())
+            self.assertEqual(fmt.anchorHref(), 'https://github.com/OrangePerfume/SanGuoHuaRongDao')
+            self.assertEqual(fmt.foreground().color(), QColor('#62402B'))
+            self.assertTrue(fmt.fontUnderline())
+            return QDialog.DialogCode.Accepted
+        try:
+            with patch.object(win, '_exec_preferences_dialog', side_effect=inspect):
+                win._open_about()
+        finally:
+            win.close()
 
     def test_default_collapsed_help_expands_without_changing_game(self):
         from huarongdao.gui import MainWindow
@@ -179,30 +211,74 @@ class ThemeGuiTests(unittest.TestCase):
         finally:
             label.close()
 
+    def test_board_surface_reveals_parent_without_fading_pieces(self):
+        from PySide6.QtWidgets import QWidget
+        from PySide6.QtGui import QColor, QPalette
+        from huarongdao.gui import BoardWidget
+        from huarongdao.model import GameModel
+        parent = QWidget()
+        parent.resize(660, 735)
+        palette = parent.palette()
+        backdrop = QColor('#1379A2')
+        palette.setColor(QPalette.ColorRole.Window, backdrop)
+        parent.setPalette(palette)
+        parent.setAutoFillBackground(True)
+        board = BoardWidget(GameModel(), parent)
+        board.setGeometry(parent.rect())
+        parent.show()
+        try:
+            self.app.processEvents()
+            x, y, unit = board._layout()
+            def sample(col, row):
+                pix = parent.grab()
+                return pix.toImage().pixelColor(round((x+col*unit)*pix.devicePixelRatio()),
+                                                round((y+row*unit)*pix.devicePixelRatio()))
+            # Classic layout has an empty cell at (1, 4), and Cao Cao at (1, 0).
+            board.set_board_opacity(100)
+            wood, piece = sample(1.5, 4.5), sample(1.5, .5)
+            board.set_board_opacity(0)
+            self.app.processEvents()
+            self.assertNotEqual(wood, backdrop)
+            self.assertEqual(sample(1.5, 4.5), backdrop)
+            self.assertEqual(sample(1.5, .5), piece)
+        finally:
+            parent.close()
+
     def test_settings_cancel_and_apply_persist_without_reset(self):
         from PySide6.QtWidgets import QDialog, QSlider, QComboBox
         from huarongdao.gui import MainWindow
         win=MainWindow()
-        keys=('ui/background_dim','ui/language','game/animation_speed')
+        keys=('ui/background_dim','ui/language','game/animation_speed','ui/board_opacity')
         before_settings={key:win.settings.value(key) for key in keys}
         try:
             win._make_move(8,1,0,1)
             before=(win.game.positions,win.game.steps,tuple(win.game.history))
             previous_dim=win.background_dim
+            previous_language=win.language
+            previous_speed=win.animation_speed
+            previous_opacity=win.board_opacity
             def edit(dialog, accepted):
-                dialog.findChild(QSlider).setValue(37)
+                dialog.findChild(QSlider, 'backgroundDimSlider').setValue(37)
+                dialog.findChild(QSlider, 'boardOpacitySlider').setValue(42)
+                self.assertEqual(win.board.board_opacity,42)
                 for combo in dialog.findChildren(QComboBox):
-                    if combo.findData('en')>=0: combo.setCurrentIndex(combo.findData('en'))
+                    self.assertEqual(combo.findData('en'), -1)
                     if combo.findData('fast')>=0: combo.setCurrentIndex(combo.findData('fast'))
                 return QDialog.DialogCode.Accepted if accepted else QDialog.DialogCode.Rejected
             with patch.object(win,'_exec_preferences_dialog',side_effect=lambda dialog:edit(dialog,False)):
                 win._open_settings()
             self.assertEqual(win.background_dim,previous_dim)
+            self.assertEqual(win.board.board_opacity,previous_opacity)
+            self.assertEqual(win.board_opacity,previous_opacity)
+            self.assertEqual(win.animation_speed,previous_speed)
+            self.assertEqual(win.language,previous_language)
             with patch.object(win,'_exec_preferences_dialog',side_effect=lambda dialog:edit(dialog,True)):
                 win._open_settings()
             self.assertEqual(win.background_dim,37)
+            self.assertEqual(win.board.board_opacity,42)
+            self.assertEqual(int(win.settings.value('ui/board_opacity')),42)
             self.assertEqual(win.background.dim,37)
-            self.assertEqual(win.language,'en')
+            self.assertEqual(win.language,previous_language)
             self.assertEqual(win.animation_speed,'fast')
             self.assertEqual(int(win.settings.value('ui/background_dim')),37)
             self.assertEqual(before,(win.game.positions,win.game.steps,tuple(win.game.history)))

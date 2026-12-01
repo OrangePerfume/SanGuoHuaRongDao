@@ -1,53 +1,132 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
+set "NO_PAUSE=0"
+if /i "%~1"=="--no-pause" set "NO_PAUSE=1"
+set "STAGE=Project directory"
+set "LOG="
 chcp 65001 >nul
-cd /d "%~dp0"
-set "PYEXE=py -3.12"
-%PYEXE% --version >nul 2>&1
-if errorlevel 1 (
-    set "PYEXE=py -3"
-    py -3 --version >nul 2>&1
-    if errorlevel 1 (
-        echo [ERROR] Python 3.12 x64 is recommended. Install Python, then run build.cmd again.
-        exit /b 1
-    )
-)
-if not exist ".venv\Scripts\python.exe" (
-    echo [1/5] Creating project virtual environment...
-    %PYEXE% -m venv .venv
-    if errorlevel 1 exit /b 1
-)
-set "P=.venv\Scripts\python.exe"
-echo [2/5] Installing fixed game dependencies and build tool...
-"%P%" -m pip install --disable-pip-version-check -r requirements-build.txt
-if errorlevel 1 exit /b 1
-echo [3/5] Checking dependency consistency and source syntax...
-"%P%" -m pip check
-if errorlevel 1 exit /b 1
-"%P%" -m compileall -q main.py huarongdao tests tools
-if errorlevel 1 exit /b 1
-echo [3/5] Running strict unit and Qt GUI tests...
-"%P%" -X faulthandler tools/run_tests.py --require-qt
-if errorlevel 1 (
-    echo [ERROR] Tests failed. Build aborted.
-    exit /b 1
-)
-echo [4/5] Building 64-bit Windows executable...
-"%P%" -m PyInstaller --noconfirm --clean --onefile --windowed --name SanGuoHuaRongDao --icon "huarongdao\assets\icon.ico" --add-data "huarongdao\assets;huarongdao\assets" main.py
-if errorlevel 1 exit /b 1
-echo [5/5] Checking output...
-if not exist "dist\SanGuoHuaRongDao.exe" (
-    echo [ERROR] Expected executable is missing.
-    exit /b 1
-)
-echo.
-"%P%" tools/check_frozen.py "dist\SanGuoHuaRongDao.exe"
-if errorlevel 1 exit /b 1
-echo [SUCCESS] Output: dist\SanGuoHuaRongDao.exe
-"%P%" tools/package_windows.py --exe "dist\SanGuoHuaRongDao.exe" --stage "build\release-package" --zip-dir dist
-if errorlevel 1 exit /b 1
-echo [SUCCESS] Single-file executable and three-file ZIP created.
-echo [SIZE] Measured Windows output sizes:
-"%P%" tools/report_build_size.py --dir "build\release-package" --exe "dist\SanGuoHuaRongDao.exe"
-if errorlevel 1 exit /b 1
+pushd "%~dp0"
+if errorlevel 1 goto :early_failed
+call :build
+set "RC=%ERRORLEVEL%"
+popd
+if not "%RC%"=="0" goto :finish_failed
+if "%NO_PAUSE%"=="0" pause
 exit /b 0
+
+:early_failed
+set "RC=1"
+echo [ERROR] Cannot open project directory: "%~dp0"
+goto :finish_failed
+
+:finish_failed
+echo [ERROR] Build stopped at: %STAGE% (exit %RC%).
+if defined LOG echo [LOG] "%LOG%"
+if "%NO_PAUSE%"=="0" pause
+exit /b %RC%
+
+:build
+rem Only this build process and its children use the offscreen Qt platform.
+set "QT_QPA_PLATFORM=offscreen"
+set "PYTHONUNBUFFERED=1"
+set "PYTHONFAULTHANDLER=1"
+set "STAGE=Initialize build log"
+call :initialize_log
+if errorlevel 1 exit /b 1
+if exist "build\frozen-smoke.log" del /q "build\frozen-smoke.log"
+set "STAGE=Check Python environment"
+call :stage
+set "P=%CD%\.venv\Scripts\python.exe"
+if exist "%P%" goto :check_venv
+set "PYEXE=py -3.12"
+%PYEXE% --version >>"%LOG%" 2>&1
+if not errorlevel 1 goto :create_venv
+set "PYEXE=py -3"
+%PYEXE% --version >>"%LOG%" 2>&1
+if not errorlevel 1 goto :create_venv
+set "PYEXE=python"
+%PYEXE% --version >>"%LOG%" 2>&1
+if errorlevel 1 goto :failed
+
+:create_venv
+set "STAGE=Create project virtual environment"
+call :stage
+%PYEXE% -m venv .venv >>"%LOG%" 2>&1
+if errorlevel 1 goto :failed
+
+:check_venv
+set "STAGE=Validate virtual environment"
+call :stage
+"%P%" -c "import struct, sys; print(sys.executable, sys.version); sys.exit(0 if struct.calcsize('P') == 8 and sys.version_info >= (3, 11) else 1)" >>"%LOG%" 2>&1
+if errorlevel 1 goto :failed
+set "STAGE=Archive previous build output"
+call :stage
+"%P%" tools/prepare_build.py >>"%LOG%" 2>&1
+if errorlevel 1 goto :failed
+set "STAGE=Install game and build dependencies"
+call :stage
+"%P%" -m pip install --disable-pip-version-check -r requirements-build.txt >>"%LOG%" 2>&1
+if errorlevel 1 goto :failed
+set "STAGE=Verify dependencies and compile source"
+call :stage
+"%P%" -m pip check >>"%LOG%" 2>&1
+if errorlevel 1 goto :failed
+"%P%" -m compileall -q main.py huarongdao tests tools >>"%LOG%" 2>&1
+if errorlevel 1 goto :failed
+set "STAGE=Strict unit and Qt GUI tests"
+call :stage
+"%P%" -X faulthandler tools/run_tests.py --require-qt >>"%LOG%" 2>&1
+if errorlevel 1 goto :failed
+set "STAGE=PyInstaller executable build"
+call :stage
+"%P%" -m PyInstaller --noconfirm --clean --onefile --windowed --name SanGuoHuaRongDao --icon "huarongdao\assets\icon.ico" --add-data "huarongdao\assets;huarongdao\assets" main.py >>"%LOG%" 2>&1
+if errorlevel 1 goto :failed
+set "STAGE=Verify executable output"
+call :stage
+if not exist "dist\SanGuoHuaRongDao.exe" (
+    >>"%LOG%" echo [ERROR] Expected executable is missing.
+    goto :failed
+)
+set "STAGE=Frozen EXE smoke test"
+call :stage
+"%P%" tools/check_frozen.py "dist\SanGuoHuaRongDao.exe" >>"%LOG%" 2>&1
+if errorlevel 1 goto :failed
+set "STAGE=Measure executable size"
+call :stage
+"%P%" tools/report_build_size.py --exe "dist\SanGuoHuaRongDao.exe" --exe-only >>"%LOG%" 2>&1
+if errorlevel 1 goto :failed
+echo [SUCCESS] Single-file executable created; Release ZIP is generated by GitHub Actions.
+>>"%LOG%" echo [SUCCESS] Single-file executable created.
+echo [INFO] Output: dist\SanGuoHuaRongDao.exe
+echo [LOG] "%LOG%"
+echo [LOG] "%CD%\build\frozen-smoke.log"
+exit /b 0
+
+:initialize_log
+if exist "build\" goto :log_directory_ready
+if exist "build" (
+    echo [ERROR] A file named build prevents creation of the build directory.
+    exit /b 1
+)
+mkdir "build"
+if not exist "build\" exit /b 1
+:log_directory_ready
+set "LOG=%CD%\build\build.log"
+ver >nul
+>"%LOG%" echo SanGuoHuaRongDao build %DATE% %TIME%
+if errorlevel 1 exit /b 1
+echo [LOG] "%LOG%"
+exit /b 0
+
+:stage
+echo [STAGE] %STAGE%
+>>"%LOG%" echo [STAGE] %STAGE% %DATE% %TIME%
+exit /b 0
+
+:failed
+set "FAIL_RC=%ERRORLEVEL%"
+if "%FAIL_RC%"=="0" set "FAIL_RC=1"
+>>"%LOG%" echo [ERROR] %STAGE% failed, exit %FAIL_RC%.
+if exist "%LOG%" type "%LOG%"
+if exist "build\frozen-smoke.log" echo [LOG] "%CD%\build\frozen-smoke.log"
+exit /b %FAIL_RC%

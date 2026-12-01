@@ -9,6 +9,13 @@ def normalize_dimming(value: object) -> int:
         return 22
 
 
+def normalize_board_opacity(value: object) -> int:
+    """Clamp persisted wood-layer opacity; old installs remain opaque."""
+    try:
+        return max(0, min(100, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 100
+
 def board_layout(width: int, height: int, language: str) -> tuple[float, float, float]:
     """Keep the board and its adjacent plaque in the same coordinate system."""
     reserve = 118 if language == 'en' else 86

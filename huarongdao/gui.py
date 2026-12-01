@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal,
+    QEasingCurve, QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal,
     QSettings, QSignalBlocker, QStandardPaths, QLockFile, QUrl,
 )
 from PySide6.QtGui import (
@@ -18,13 +18,17 @@ from PySide6.QtWidgets import (
     QMenu, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
     QDialog, QDialogButtonBox, QFormLayout, QSlider, QGridLayout, QProgressBar,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
+    QStyle, QStyleOptionButton, QStylePainter,
 )
 
 from . import __version__
+from .dialog_theme import DIALOG_STYLE
+from .achievements import ACHIEVEMENTS, AchievementStore, achievement_progress
+from .campaign import CAMPAIGN_PUZZLES, CampaignSession, CampaignRecords, CampaignStatus
 from .core import (BOARD_W, BOARD_H, PIECES, display_hint_rectangles,
                    occupied_by, shifted_group, target_for_click, destination_footprints)
 from .model import GameModel
-from .challenge import ChallengeSession, ChallengeSpec, AVAILABLE_MODES, difficulties_for, stars_for
+from .challenge import ChallengeSession, ChallengeSpec, AVAILABLE_MODES, DIFFICULTIES, difficulties_for, stars_for
 from .challenge_records import ChallengeRecords, InvalidChallengeRecord
 from .challenge_ui import PreparationClock, archive_invalid_record, read_challenge_overview
 from .hint import NextMove, next_move, format_hint
@@ -32,7 +36,7 @@ from .motion import ANIMATION_DURATIONS_MS, MotionTrack
 from .records import RecordStore
 from .progress import InvalidProgress, Profile, ProgressStore
 from .puzzles import PUZZLES
-from .theme import board_layout, plaque_geometry, normalize_dimming
+from .theme import board_layout, plaque_geometry, normalize_dimming, normalize_board_opacity
 from .i18n import LANGUAGES, HELP_IDS, DEFAULT_LANGUAGE, normalize_language, piece_name, selected_names, tr
 
 ASSETS = Path(__file__).resolve().parent / "assets"
@@ -93,6 +97,12 @@ class SingleLineTitle(QLabel):
         self.setText(text)
         self.setToolTip(text)
         self._fit_text()
+
+    def setText(self, text: str) -> None:
+        if text != self.text():
+            super().setText(text)
+            self.setToolTip(text)
+            self._fit_text()
 
     def _fit_text(self) -> None:
         if not hasattr(self, '_preferred_font') or self._fitting:
@@ -163,6 +173,7 @@ class BoardWidget(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._images = [QPixmap(str(ASSETS / "portraits" / f"{name}.png")) for name in PORTRAITS]
         self._board = QPixmap(str(ASSETS / "wood_board.jpg"))
+        self.board_opacity = 100
         self.selection_plaque = None
         self._selected: set[int] = set()
         self.solution_hint: NextMove | None = None
@@ -183,6 +194,12 @@ class BoardWidget(QWidget):
         self._animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._animation.valueChanged.connect(self._frame)
         self._animation.finished.connect(self._end_animation)
+
+    def set_board_opacity(self, value: object) -> None:
+        opacity = normalize_board_opacity(value)
+        if self.board_opacity != opacity:
+            self.board_opacity = opacity
+            self.update()
 
     def sizeHint(self) -> QSize:
         return QSize(660, 735)
@@ -424,6 +441,15 @@ class BoardWidget(QWidget):
         # Keep the battlefield visible around the independently painted board.
         x0, y0, unit = self._layout()
         frame = QRectF(x0-24, y0-24, unit*4+48, unit*5+48)
+        board_rect = QRectF(x0,y0,4*unit,5*unit)
+        painter.save()
+        if self.board_opacity < 100:
+            # Cut the play area out of opaque frame and shadow layers.
+            exterior = QPainterPath()
+            exterior.addRect(QRectF(self.rect()))
+            opening = QPainterPath()
+            opening.addRect(board_rect)
+            painter.setClipPath(exterior.subtracted(opening), Qt.ClipOperation.IntersectClip)
         painter.setBrush(c("#120B07", 160))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(frame.translated(5,8), 16,16)
@@ -434,9 +460,12 @@ class BoardWidget(QWidget):
         painter.setPen(QPen(c("#8D5527"), 3))
         painter.setBrush(c("#3A2114"))
         painter.drawRoundedRect(inner_frame, 7,7)
-        board_rect = QRectF(x0,y0,4*unit,5*unit)
+        painter.restore()
+        painter.save()
+        painter.setOpacity(self.board_opacity / 100)
         image_fill(painter,self._board,board_rect)
         painter.fillRect(board_rect,c("#3B2110",35))
+        painter.restore()
         painter.setPen(QPen(c("#3C2114", 76), 1))
         for gx in range(1,4):
             px = x0+gx*unit
@@ -769,8 +798,53 @@ class ParchmentPanel(QFrame):
         p.end()
 
 
-def dark_button(text: str, shade: str, parent: QWidget, action: str | None = None) -> QPushButton:
-    b=QPushButton(text,parent)
+class CompactFeatureButton(QPushButton):
+    """Two-column feature entry with wrapped, fully visible localized text.
+
+    QPushButton's native minimumSizeHint reserves an entire unbroken line.
+    On Windows this can force a hidden horizontal scrollbar even when the
+    sidebar itself is only 400 logical pixels wide. Keep the accessible text
+    intact and paint it in the available content rectangle instead.
+    """
+    def minimumSizeHint(self) -> QSize:
+        return QSize(84, 44)
+
+    def sizeHint(self) -> QSize:
+        return QSize(144, 44)
+
+    def text_layout(self):
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        rect = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, self)
+        # Leave a small additional margin for glyph overhang at fractional DPI.
+        rect = rect.adjusted(2, 1, -2, -1)
+        flags = int(Qt.AlignmentFlag.AlignCenter) | int(Qt.TextFlag.TextWordWrap)
+        candidate = QFont(self.font())
+        # Normally the shared 10pt font fits in one or two lines. Only reduce
+        # it for unusually narrow content or a larger effective system font.
+        for point in range(max(1, candidate.pointSize()), 0, -1):
+            candidate.setPointSize(point)
+            metrics = QFontMetrics(candidate, self)
+            bounds = metrics.boundingRect(QRect(0, 0, max(1, rect.width()), 10000), flags, self.text())
+            if bounds.width() <= rect.width() and bounds.height() <= rect.height():
+                break
+        return rect, flags, candidate, bounds
+
+    def paintEvent(self, event):
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = ''
+        painter = QStylePainter(self)
+        painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
+        rect, flags, candidate, _ = self.text_layout()
+        painter.setFont(candidate)
+        painter.setPen(c('#F8E8C4' if self.isEnabled() else '#C4AD91'))
+        painter.drawText(rect, flags, self.text())
+        painter.end()
+
+
+def dark_button(text: str, shade: str, parent: QWidget, action: str | None = None, *, compact: bool = False) -> QPushButton:
+    b = CompactFeatureButton(text, parent) if compact else QPushButton(text, parent)
     b.setMinimumHeight(51)
     if action is not None:
         b.setIcon(QIcon(str(ASSETS / f"icon_{action}.png")))
@@ -788,9 +862,78 @@ def dark_button(text: str, shade: str, parent: QWidget, action: str | None = Non
     return b
 
 
+def toolbar_icon(kind: str) -> QIcon:
+    """Paint scalable, font-independent toolbar symbols in the theme palette."""
+    icon = QIcon()
+    for scale in (1, 2, 3):
+        pixmap = QPixmap(24 * scale, 24 * scale)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        pixmap.setDevicePixelRatio(scale)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(c('#F6D9A2'), 1.7)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if kind == 'puzzle':
+            painter.drawRoundedRect(QRectF(3, 3, 18, 18), 2, 2)
+            painter.drawLine(QPointF(10, 3), QPointF(10, 21))
+            painter.drawLine(QPointF(3, 11), QPointF(10, 11))
+            painter.drawLine(QPointF(10, 14), QPointF(21, 14))
+            painter.drawLine(QPointF(16, 14), QPointF(16, 21))
+        elif kind == 'language':
+            painter.drawEllipse(QRectF(3, 3, 18, 18))
+            painter.drawEllipse(QRectF(8, 3, 8, 18))
+            painter.drawLine(QPointF(3, 12), QPointF(21, 12))
+            painter.drawLine(QPointF(5, 7.5), QPointF(19, 7.5))
+            painter.drawLine(QPointF(5, 16.5), QPointF(19, 16.5))
+        elif kind == 'settings':
+            path = QPainterPath()
+            for tooth in range(8):
+                for offset, radius in ((-.5, 7.6), (-.31, 10), (.31, 10), (.5, 7.6)):
+                    angle = (tooth + offset) * math.pi / 4
+                    point = QPointF(12 + radius * math.cos(angle), 12 + radius * math.sin(angle))
+                    if tooth == 0 and offset == -.5:
+                        path.moveTo(point)
+                    else:
+                        path.lineTo(point)
+            path.closeSubpath()
+            painter.drawPath(path)
+            painter.drawEllipse(QRectF(9, 9, 6, 6))
+        elif kind == 'about':
+            painter.drawEllipse(QRectF(3, 3, 18, 18))
+            painter.drawLine(QPointF(12, 11), QPointF(12, 17))
+            painter.setBrush(c('#F6D9A2'))
+            painter.drawEllipse(QRectF(11.35, 6.8, 1.3, 1.3))
+        painter.end()
+        icon.addPixmap(pixmap)
+    return icon
+
+
+def toolbar_button(kind: str, parent: QWidget) -> QPushButton:
+    button = QPushButton(parent)
+    button.setFixedSize(44, 42)
+    button.setIcon(toolbar_icon(kind))
+    button.setIconSize(QSize(24, 24))
+    button.setFont(font(10, True))
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    button.setStyleSheet("""
+        QPushButton { color:#F7DEAF; background:#50301D; border:2px solid #C69A62;
+                      border-radius:8px; padding:2px 4px; }
+        QPushButton:hover { background:#755030; border-color:#F0D293; }
+        QPushButton:pressed { background:#34241C; }
+        QPushButton:focus { border-color:#FFF0A6; }
+        QPushButton:disabled { background:#706356; border-color:#93806A; }
+        QPushButton::menu-indicator { image:none; width:0px; }
+    """)
+    return button
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        self.setStyleSheet(DIALOG_STYLE)
         self.game=GameModel()
         self.challenge: ChallengeSession | None = None
         self._classic_game: GameModel | None = None
@@ -831,6 +974,7 @@ class MainWindow(QMainWindow):
         if self.animation_speed not in ANIMATION_DURATIONS_MS:
             self.animation_speed = 'normal'
         self.background_dim = normalize_dimming(self.settings.value('ui/background_dim', 22))
+        self.board_opacity = normalize_board_opacity(self.settings.value('ui/board_opacity', 100))
         self.setWindowTitle(tr(self.language, 'window_title'))
         self.setWindowIcon(QIcon(str(ASSETS/'icon.png')))
         self.setMinimumSize(990,700)
@@ -871,18 +1015,8 @@ class MainWindow(QMainWindow):
         titles.addWidget(title)
         titles.addWidget(subtitle)
         titlebar.addLayout(titles, 1)
-        self.language_button = QPushButton(root)
+        self.language_button = toolbar_button('language', root)
         self.language_button.setObjectName('languageButton')
-        self.language_button.setMinimumHeight(38)
-        self.language_button.setMinimumWidth(164)
-        self.language_button.setFont(font(10, True))
-        self.language_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.language_button.setStyleSheet("""
-            QPushButton { color:#F7DEAF; background:#50301D; border:1px solid #C69A62;
-                          border-radius:8px; padding:7px 10px; }
-            QPushButton:hover { background:#755030; border-color:#F0D293; }
-            QPushButton::menu-indicator { image:none; }
-        """)
         self.language_menu = QMenu(self.language_button)
         self.language_menu.setObjectName('languageMenu')
         self.language_menu.setStyleSheet("""
@@ -902,10 +1036,8 @@ class MainWindow(QMainWindow):
             self.language_menu.addAction(action)
             self.language_actions[locale] = action
         self.language_button.setMenu(self.language_menu)
-        self.puzzle_button = dark_button(tr(self.language, 'puzzle_button'), '#50301D', root)
+        self.puzzle_button = toolbar_button('puzzle', root)
         self.puzzle_button.setObjectName('puzzleButton')
-        self.puzzle_button.setMinimumHeight(38)
-        self.puzzle_button.setFont(font(10, True))
         self.puzzle_menu = QMenu(self.puzzle_button)
         self.puzzle_menu.setStyleSheet(self.language_menu.styleSheet())
         self.puzzle_group = QActionGroup(self.puzzle_menu)
@@ -919,13 +1051,12 @@ class MainWindow(QMainWindow):
             self.puzzle_menu.addAction(action)
             self.puzzle_actions[puzzle_id] = action
         self.puzzle_button.setMenu(self.puzzle_menu)
+        self.puzzle_menu.aboutToShow.connect(self._refresh_puzzle_labels)
         titlebar.addWidget(self.puzzle_button)
         titlebar.addWidget(self.language_button)
-        self.settings_button = dark_button(tr(self.language, 'settings'), '#50301D', root)
-        self.about_button = dark_button(tr(self.language, 'about'), '#50301D', root)
+        self.settings_button = toolbar_button('settings', root)
+        self.about_button = toolbar_button('about', root)
         for button in (self.settings_button, self.about_button):
-            button.setMinimumHeight(38)
-            button.setFont(font(10, True))
             titlebar.addWidget(button)
         self.settings_button.clicked.connect(self._open_settings)
         self.about_button.clicked.connect(self._open_about)
@@ -933,6 +1064,7 @@ class MainWindow(QMainWindow):
         main=QHBoxLayout()
         main.setSpacing(17)
         self.board=BoardWidget(self.game)
+        self.board.set_board_opacity(self.board_opacity)
         self.board.set_animation_speed(self.animation_speed)
         self.board.move_requested.connect(self._make_move)
         self.board.group_move_requested.connect(self._make_group_move)
@@ -1010,20 +1142,46 @@ class MainWindow(QMainWindow):
         self.best_label.setFont(font(10,True))
         self.best_label.setStyleSheet('color:#775136; background:transparent;')
         progress_layout.addWidget(self.best_label)
-        self.stats_button = dark_button(tr(self.language, 'stats_title'), '#79532E', progress_card)
-        self.stats_button.setMinimumHeight(34)
-        self.stats_button.setFont(font(10, True))
-        self.stats_button.clicked.connect(self._open_statistics)
-        progress_layout.addWidget(self.stats_button)
-        self.challenge_button = dark_button('', '#79532E', progress_card)
+        # Independent feature group; all four entry buttons share geometry.
+        feature_card, feature_layout = self._section_card(side)
+        self.feature_heading = QLabel(tr(self.language, 'feature_heading'))
+        self.feature_heading.setFont(font(13, True))
+        wrap_to_available_width(self.feature_heading)
+        self.feature_heading.setStyleSheet('color:#62402B; background:transparent;')
+        feature_layout.addWidget(self.feature_heading)
+        feature_grid = QGridLayout()
+        feature_grid.setSpacing(6)
+        self.stats_button = dark_button('', '#79532E', feature_card, compact=True)
+        self.achievement_button = dark_button('', '#79532E', feature_card, compact=True)
+        self.challenge_button = dark_button('', '#79532E', feature_card, compact=True)
         self.challenge_button.setObjectName('challengeButton')
-        self.challenge_button.setMinimumHeight(34)
-        self.challenge_button.setFont(font(10, True))
-        self.challenge_button.clicked.connect(self._choose_challenge)
-        progress_layout.addWidget(self.challenge_button)
-        self.challenge_overview = dark_button('', '#79532E', progress_card)
-        self.challenge_overview.clicked.connect(self._open_challenge_overview)
-        progress_layout.addWidget(self.challenge_overview)
+        self.challenge_overview = dark_button('', '#79532E', feature_card, compact=True)
+        for i, (button, callback) in enumerate((
+                (self.stats_button, self._open_statistics),
+                (self.achievement_button, self._open_achievements),
+                (self.challenge_button, self._choose_challenge),
+                (self.challenge_overview, self._open_challenge_overview))):
+            button.setFixedHeight(44)
+            button.setMinimumWidth(0)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            button.setFont(font(10, True))
+            button.setStyleSheet(button.styleSheet().replace('padding:7px 13px;', 'padding:3px 4px;'))
+            button.clicked.connect(callback)
+            feature_grid.addWidget(button, i // 2, i % 2)
+        feature_grid.setColumnMinimumWidth(0, 84)
+        feature_grid.setColumnMinimumWidth(1, 84)
+        feature_grid.setColumnStretch(0, 1)
+        feature_grid.setColumnStretch(1, 1)
+        feature_layout.addLayout(feature_grid)
+        self.achievement_notice = QLabel(feature_card)
+        wrap_to_available_width(self.achievement_notice)
+        self.achievement_notice.setStyleSheet('color:#79532E; background:transparent;')
+        self.achievement_notice.hide()
+        feature_layout.addWidget(self.achievement_notice)
+        self._recent_achievement_ids = ()
+        self._achievement_timer = QTimer(self)
+        self._achievement_timer.setSingleShot(True)
+        self._achievement_timer.timeout.connect(self._hide_achievement_notice)
         self.challenge_panel, challenge_layout = self._section_card(progress_card)
         self.challenge_status = QLabel(self.challenge_panel)
         self.challenge_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -1066,6 +1224,7 @@ class MainWindow(QMainWindow):
         self.save_status.hide()
         progress_layout.addWidget(self.save_status)
         side_layout.addWidget(progress_card)
+        side_layout.addWidget(feature_card)
         controls=QLabel(tr(self.language, 'controls'))
         self.controls_label = controls
         controls.setFont(font(13,True))
@@ -1129,13 +1288,11 @@ class MainWindow(QMainWindow):
         hint_actions.addWidget(self.clear_hint_button, 1)
         card_layout.addLayout(hint_actions)
         side_layout.addWidget(self.hint_card)
-        speed_title = QLabel(tr(self.language, 'speed_heading'))
+        speed_title = QLabel(tr(self.language, 'speed_heading'), side)
         self.speed_title_label = speed_title
         speed_title.setFont(font(11, True))
         wrap_to_available_width(speed_title)
         speed_title.setStyleSheet('color:#62402B; background:transparent;')
-        speed_row = QHBoxLayout()
-        speed_row.addWidget(speed_title, 1)
         self.speed_combo = QComboBox(side)
         self.speed_combo.setObjectName('animationSpeed')
         self.speed_combo.setFont(font(11))
@@ -1152,8 +1309,11 @@ class MainWindow(QMainWindow):
         """)
         self.speed_combo.currentIndexChanged.connect(self._change_animation_speed)
         self.speed_combo.setMinimumWidth(100)
-        speed_row.addWidget(self.speed_combo, 1)
-        side_layout.addLayout(speed_row)
+        # Retain an internal preference adapter for existing settings and tests.
+        self.speed_combo.hide()
+        self.speed_title_label.hide()
+        # No duplicate speed control in the main layout.
+
         self.help_toggle = QPushButton(side)
         self.help_toggle.setCheckable(True)
         self.help_toggle.setMinimumHeight(36)
@@ -1269,10 +1429,11 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(t('window_title'))
         self.title_label.set_title(t('main_title'), 20 if language == 'en' else 28, True)
         self.subtitle_label.set_title(t('subtitle'), 11)
-        self.settings_button.setText(t('settings'))
-        self.about_button.setText(t('about'))
-        self.language_button.setText(t('language_button'))
-        self.language_button.setToolTip(t('language_tooltip'))
+        for button, key in ((self.settings_button, 'settings'), (self.about_button, 'about')):
+            button.setToolTip(t(key))
+            button.setAccessibleName(t(key))
+        self.language_button.setToolTip(t('language_button').removesuffix(' ▾') + '\n' + t('language_tooltip'))
+        self.language_button.setAccessibleName(t('language_button').removesuffix(' ▾'))
         self.language_actions[language].setChecked(True)
         self._refresh_puzzle_labels()
         self.chapter_header.setFont(font(18 if language == 'en' else 24, True))
@@ -1290,6 +1451,9 @@ class MainWindow(QMainWindow):
         self.time_caption.setText(t('time'))
         self.controls_label.setText(t('controls'))
         self.stats_button.setText(t('stats_title'))
+        self.feature_heading.setText(t('feature_heading'))
+        self.achievement_button.setText(t('achievement_title'))
+        self._update_achievement_notice()
         self.challenge_retry.setText(t('challenge_retry'))
         self.challenge_overview.setText(t('challenge_overview'))
         self.challenge_summary.setText(t('challenge_summary'))
@@ -1357,7 +1521,7 @@ class MainWindow(QMainWindow):
         name.setFont(font(10,True))
         wrap_to_available_width(name)
         name.setStyleSheet('color:#755239;')
-        number=QLabel(value)
+        number=SingleLineTitle(value, 22, True)
         number.setAlignment(Qt.AlignmentFlag.AlignCenter)
         number.setFont(font(22,True))
         number.setStyleSheet('color:#4A2C1D;')
@@ -1445,9 +1609,15 @@ class MainWindow(QMainWindow):
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(t('confirm_no'))
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
+        campaign_button = dark_button(t('campaign_title'), '#79532E', dialog)
+        campaign_button.clicked.connect(lambda: dialog.done(2))
+        layout.addWidget(campaign_button)
         layout.addWidget(buttons)
-        if self._exec_preferences_dialog(dialog) == QDialog.DialogCode.Accepted:
+        choice = self._exec_preferences_dialog(dialog)
+        if choice == QDialog.DialogCode.Accepted:
             self._start_challenge(chosen())
+        elif choice == 2:
+            self._open_campaign()
 
     def _start_challenge(self, spec: ChallengeSpec, clock=None) -> bool:
         if self._challenge_transition:
@@ -1618,6 +1788,7 @@ class MainWindow(QMainWindow):
                 snapshot = self.challenge.result
                 if improved:
                     self._challenge_best = {'steps': snapshot.steps, 'milliseconds': snapshot.milliseconds}
+                self._refresh_achievements()
         self._challenge_error = self._challenge_read_error or self._challenge_write_error
 
     def _refresh_challenge(self) -> None:
@@ -1630,6 +1801,7 @@ class MainWindow(QMainWindow):
         self.challenge_overview.setEnabled(not active)
         self.puzzle_button.setEnabled(not active)
         self.stats_button.setEnabled(not active)
+        self.achievement_button.setEnabled(not active)
         self.hint_card.setVisible(not active)
         if not active:
             self.board.challenge_budget = None
@@ -1716,7 +1888,7 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle(t('challenge_summary'))
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        dialog.setStyleSheet('QDialog {background:#F4E3C4;} QLabel {color:#62402B;}')
+        dialog.setStyleSheet(DIALOG_STYLE)
         dialog.resize(420, 300)
         layout = QVBoxLayout(dialog)
         heading = QLabel(t('challenge_' + snapshot.status))
@@ -1787,7 +1959,8 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle(t('challenge_overview'))
         dialog.resize(720, 520)
-        dialog.setStyleSheet('QDialog {background:#F4E3C4;} QLabel {color:#62402B;}')
+        dialog.setFont(font(10))
+        dialog.setStyleSheet(DIALOG_STYLE)
         layout = QVBoxLayout(dialog)
         completed = sum(bool(best) for _, best in records)
         label = QLabel(t('challenge_completed', done=completed, total=len(records)))
@@ -1809,7 +1982,11 @@ class MainWindow(QMainWindow):
                 item = QTableWidgetItem(value)
                 item.setToolTip(value)
                 table.setItem(row, col, item)
-        table.resizeRowsToContents()
+        table.setAlternatingRowColors(True)
+        table.setWordWrap(False)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        table.verticalHeader().setDefaultSectionSize(42)
         layout.addWidget(table)
         done = QPushButton(t('dialog_ok'), dialog)
         done.clicked.connect(dialog.accept)
@@ -1947,6 +2124,7 @@ class MainWindow(QMainWindow):
         self._progress_timer.setInterval(5000)
         self._progress_timer.timeout.connect(self._checkpoint_running_game)
         self._progress_timer.start()
+        self._refresh_achievements()
 
     def _checkpoint_running_game(self) -> None:
         if (self.challenge is None and self.game.running) or self._save_failed:
@@ -1980,8 +2158,10 @@ class MainWindow(QMainWindow):
                 self._new_best = self.profile.remember_best(self.game.puzzle_id, self.game.steps,
                                                             int(self.game.elapsed))
                 self._load_best()
-        self._save_progress()
+        saved = self._save_progress()
         if self.game.finished:
+            if saved:
+                self._refresh_achievements()
             self._refresh_puzzle_labels()
 
     def _recover_progress(self) -> bool:
@@ -2039,7 +2219,7 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle(t('stats_title'))
         dialog.resize(650, 620)
-        dialog.setStyleSheet('QDialog {background:#F4E3C4;} QLabel {color:#62402B;}')
+        dialog.setStyleSheet(DIALOG_STYLE)
         layout = QVBoxLayout(dialog)
         title = QLabel(t('stats_title'), dialog)
         title.setFont(font(16, True))
@@ -2129,38 +2309,215 @@ class MainWindow(QMainWindow):
         layout.addLayout(buttons)
         self._exec_preferences_dialog(dialog)
 
+    def _hide_achievement_notice(self):
+        self._recent_achievement_ids = ()
+        self.achievement_notice.hide()
+
+    def _update_achievement_notice(self):
+        if self._recent_achievement_ids:
+            names = ' · '.join(tr(self.language, 'ach_' + key) for key in self._recent_achievement_ids)
+            self.achievement_notice.setText(tr(self.language, 'achievement_new', names=names))
+            self.achievement_notice.show()
+            self._achievement_timer.start(6000)
+
+    def _refresh_achievements(self):
+        # Never persist counters from a read-only or invalid classic profile.
+        if (not self._records_writable or self._progress_lock is None
+                or self.progress_store is None or self._save_failed):
+            return
+        try:
+            _, new = AchievementStore(self.record_directory).update(self.profile)
+        except (OSError, ValueError):
+            self._recent_achievement_ids = ()
+            self.achievement_notice.setText(tr(self.language, 'achievement_error'))
+            self.achievement_notice.show()
+            self._achievement_timer.start(6000)
+            return
+        if new:
+            self._recent_achievement_ids = tuple(a.id for a in ACHIEVEMENTS if a.id in new)
+            self._update_achievement_notice()
+
+    def _open_campaign(self):
+        if self.challenge is not None or self._challenge_transition:
+            return
+        t = lambda key, **kw: tr(self.language, key, **kw)
+        dialog = QDialog(self)
+        dialog.setWindowTitle(t('campaign_title'))
+        dialog.setMinimumWidth(380)
+        layout = QVBoxLayout(dialog)
+        description = QLabel(t('campaign_rules'))
+        wrap_to_available_width(description)
+        layout.addWidget(description)
+        difficulty = QComboBox(dialog)
+        for key in DIFFICULTIES:
+            difficulty.addItem(t('challenge_' + key), key)
+        difficulty.setCurrentIndex(1)
+        layout.addWidget(difficulty)
+        best_label = QLabel()
+        wrap_to_available_width(best_label)
+        layout.addWidget(best_label)
+        def update_best(_index=0):
+            try:
+                best = CampaignRecords(self.record_directory, difficulty.currentData()).load()
+                ms = best.get('milliseconds', 0)
+                text = t('challenge_best', steps=best['steps'], time=f'{self._challenge_time(ms//1000)}.{ms%1000:03}') if best else t('challenge_no_best')
+            except (OSError, ValueError):
+                text = t('challenge_read_error')
+            best_label.setText(text)
+        difficulty.currentIndexChanged.connect(update_best)
+        update_best()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dialog)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(t('challenge_start'))
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(t('confirm_no'))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if self._exec_preferences_dialog(dialog) != QDialog.DialogCode.Accepted:
+            return
+        writable = self._records_writable and self._progress_lock is not None
+        if not writable and not self._confirm_discard(t('campaign_title'), t('challenge_readonly_confirm')):
+            return
+        was_running = self.game.running
+        if was_running:
+            self.game.toggle_pause()
+        while self.progress_store is not None and not self._save_progress():
+            choice = self._ask_save_failure(for_challenge=True)
+            if choice == 'discard':
+                break
+            if choice != 'retry':
+                if was_running:
+                    self.game.toggle_pause()
+                self._update_stats()
+                return
+        self._update_stats()
+        campaign = CampaignDialog(self, difficulty.currentData(), writable)
+        self._exec_preferences_dialog(campaign)
+        self._update_stats()
+
+    def _open_achievements(self) -> None:
+        if self.challenge is not None:
+            return
+        if self._progress_state == 'save_locked':
+            self._load_readonly_profile()
+        t = lambda key, **kw: tr(self.language, key, **kw)
+        store = AchievementStore(self.record_directory)
+        error = False
+        try:
+            unlocked = store.load()
+            if self._records_writable and self._progress_lock is not None and self._save_progress():
+                unlocked, new = store.update(self.profile)
+                if new:
+                    self._recent_achievement_ids = tuple(a.id for a in ACHIEVEMENTS if a.id in new)
+                    self._update_achievement_notice()
+        except (OSError, ValueError, RecursionError):
+            unlocked = frozenset()
+            error = True
+        progress = achievement_progress(self.profile, self.record_directory)
+        dialog = QDialog(self)
+        dialog.setWindowTitle(t('achievement_title'))
+        dialog.setStyleSheet(DIALOG_STYLE)
+        dialog.resize(650, 540)
+        layout = QVBoxLayout(dialog)
+        heading = QLabel(t('achievement_count', done=len(unlocked), total=len(ACHIEVEMENTS)))
+        heading.setFont(font(15, True))
+        layout.addWidget(heading)
+        meter = QProgressBar(dialog)
+        meter.setRange(0, len(ACHIEVEMENTS))
+        meter.setValue(len(unlocked))
+        layout.addWidget(meter)
+        if error:
+            layout.addWidget(QLabel(t('achievement_error')))
+        scroll = QScrollArea(dialog)
+        scroll.setWidgetResizable(True)
+        content = QWidget(scroll)
+        cards = QGridLayout(content)
+        for i, item in enumerate(ACHIEVEMENTS):
+            card, box = self._section_card(content)
+            earned = item.id in unlocked
+            badge = QLabel()
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setPixmap(achievement_medal(i, item.tier, earned))
+            box.addWidget(badge)
+            name = QLabel(t('ach_' + item.id))
+            name.setFont(font(12, True))
+            wrap_to_available_width(name)
+            box.addWidget(name)
+            detail = QLabel(t('ach_desc_' + item.id))
+            wrap_to_available_width(detail)
+            box.addWidget(detail)
+            state = QLabel(t('achievement_unlocked') if earned else t('achievement_locked') +
+                           f" · {min(progress[item.id], item.target)}/{item.target}")
+            wrap_to_available_width(state)
+            box.addWidget(state)
+            cards.addWidget(card, i // 2, i % 2)
+        scroll.setWidget(content)
+        layout.addWidget(scroll)
+        done = QPushButton(t('dialog_ok'), dialog)
+        done.clicked.connect(dialog.accept)
+        layout.addWidget(done)
+        self._exec_preferences_dialog(dialog)
+
     def _open_settings(self) -> None:
         t = lambda key: tr(self.language, key)
         dialog = QDialog(self)
         dialog.setWindowTitle(t('settings'))
+        dialog.setMinimumWidth(360)
+        dialog.setFont(font(11))
+        dialog.setStyleSheet(DIALOG_STYLE)
         layout = QFormLayout(dialog)
-        language = QComboBox(dialog)
-        for key, name in LANGUAGES:
-            language.addItem(name, key)
-        language.setCurrentIndex(language.findData(self.language))
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
         speed = QComboBox(dialog)
         for key in ('slow', 'normal', 'fast'):
             speed.addItem(t('speed_' + key), key)
         speed.setCurrentIndex(speed.findData(self.animation_speed))
         dim = QSlider(Qt.Orientation.Horizontal, dialog)
+        dim.setObjectName('backgroundDimSlider')
         dim.setRange(0, 65)
         dim.setValue(self.background_dim)
-        layout.addRow(t('language_heading'), language)
         layout.addRow(t('speed_heading'), speed)
-        layout.addRow(t('background_dim'), dim)
+        dim_row = QHBoxLayout()
+        dim_value = QLabel(f'{dim.value()}%')
+        dim.valueChanged.connect(lambda value: dim_value.setText(f'{value}%'))
+        dim_row.addWidget(dim, 1)
+        dim_row.addWidget(dim_value)
+        layout.addRow(t('background_dim'), dim_row)
+        opacity = QSlider(Qt.Orientation.Horizontal, dialog)
+        opacity.setObjectName('boardOpacitySlider')
+        opacity.setRange(0, 100)
+        opacity.setValue(self.board_opacity)
+        opacity_row = QHBoxLayout()
+        opacity_value = QLabel(f'{opacity.value()}%')
+        opacity.valueChanged.connect(lambda value: opacity_value.setText(f'{value}%'))
+        opacity.valueChanged.connect(self.board.set_board_opacity)
+        opacity_row.addWidget(opacity, 1)
+        opacity_row.addWidget(opacity_value)
+        layout.addRow(t('board_opacity'), opacity_row)
+        description = QLabel(t('board_opacity_help'))
+        wrap_to_available_width(description)
+        layout.addRow(description)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dialog)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText(t('dialog_ok'))
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(t('confirm_no'))
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
+        reset = buttons.addButton(t('restore_defaults'), QDialogButtonBox.ButtonRole.ResetRole)
+        reset.clicked.connect(lambda: (speed.setCurrentIndex(speed.findData('normal')), dim.setValue(22), opacity.setValue(100)))
         layout.addRow(buttons)
-        if self._exec_preferences_dialog(dialog) == QDialog.DialogCode.Accepted:
+        try:
+            accepted = self._exec_preferences_dialog(dialog) == QDialog.DialogCode.Accepted
+        finally:
+            # Rejecting the dialog restores the last committed preference.
+            self.board.set_board_opacity(self.board_opacity)
+        if accepted:
+            self.board_opacity = opacity.value()
+            self.board.set_board_opacity(self.board_opacity)
+            self.settings.setValue('ui/board_opacity', self.board_opacity)
             self.background_dim = dim.value()
             self.background.dim = self.background_dim
             self.background.update()
             self.settings.setValue('ui/background_dim', self.background_dim)
             self.speed_combo.setCurrentIndex(self.speed_combo.findData(speed.currentData()))
-            self.set_language(language.currentData())
             self.settings.sync()
 
     def _open_about(self) -> None:
@@ -2173,7 +2530,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
         layout.addWidget(QLabel(t('edition')))
         layout.addWidget(QLabel('MIT License · OrangePerfume'))
-        link = QLabel('<a href="https://github.com/OrangePerfume/SanGuoHuaRongDao">GitHub · SanGuoHuaRongDao</a>')
+        # Rich-text anchors otherwise inherit the Windows accent/link color.
+        link = QLabel('<a href="https://github.com/OrangePerfume/SanGuoHuaRongDao" '
+                      'style="color:#62402B; text-decoration:underline;">GitHub · SanGuoHuaRongDao</a>')
+        link.setObjectName('aboutProjectLink')
+        link.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse |
+                                     Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
         link.setOpenExternalLinks(True)
         layout.addWidget(link)
         button = QPushButton(t('dialog_ok'))
@@ -2182,6 +2544,8 @@ class MainWindow(QMainWindow):
         self._exec_preferences_dialog(dialog)
 
     def _exec_preferences_dialog(self, dialog: QDialog) -> int:
+        if not dialog.styleSheet():
+            dialog.setStyleSheet(DIALOG_STYLE)
         self._restart_confirming = True
         self._win_timer.stop()
         try:
@@ -2265,6 +2629,7 @@ class MainWindow(QMainWindow):
         if not score_saved:
             message += '\n\n' + tr(self.language, 'win_save_error')
         dialog = QMessageBox(self)
+        dialog.setStyleSheet(DIALOG_STYLE)
         dialog.setWindowTitle(tr(self.language, 'win_title'))
         dialog.setIcon(QMessageBox.Icon.Information)
         dialog.setText(message)
@@ -2291,20 +2656,21 @@ class MainWindow(QMainWindow):
         puzzle = PUZZLES[self.game.puzzle_id]
         t = lambda key, **kwargs: tr(self.language, key, **kwargs)
         name = t('puzzle_' + puzzle.id)
-        self.puzzle_button.setText(t('puzzle_button'))
-        self.puzzle_button.setToolTip(name)
+        self.puzzle_button.setToolTip(t('puzzle_select_tooltip', name=name))
+        self.puzzle_button.setAccessibleName(t('puzzle_select_tooltip', name=name))
         self.chapter_header.setText(t('chapter_title') if puzzle.id == 'classic' else name)
         self.tagline_label.setText(t('puzzle_minimum', steps=puzzle.minimum_steps))
         for puzzle_id, action in self.puzzle_actions.items():
             label = t('puzzle_menu_item', name=t('puzzle_' + puzzle_id),
                       steps=PUZZLES[puzzle_id].minimum_steps)
-            action.setText(('✓ ' if self.profile.stats[puzzle_id]['wins'] or
-                            puzzle_id in self.profile.best_scores else '') + label)
+            completed = bool(self.profile.stats[puzzle_id]['wins'] or puzzle_id in self.profile.best_scores)
+            action.setText(label + (t('puzzle_completed_suffix') if completed else ''))
             action.setChecked(puzzle_id == puzzle.id)
         self.board.update()
 
     def _confirm_discard(self, title: str, message: str) -> bool:
         dialog = QMessageBox(self)
+        dialog.setStyleSheet(DIALOG_STYLE)
         dialog.setWindowTitle(title)
         dialog.setIcon(QMessageBox.Icon.Question)
         dialog.setText(message)
@@ -2370,6 +2736,7 @@ class MainWindow(QMainWindow):
     def _ask_save_failure(self, for_challenge=False) -> str:
         t = lambda key: tr(self.language, key)
         dialog = QMessageBox(self)
+        dialog.setStyleSheet(DIALOG_STYLE)
         dialog.setWindowTitle(t('challenge_title' if for_challenge else 'save_close_title'))
         dialog.setText(t('challenge_save_before' if for_challenge else 'save_close_message'))
         dialog.setIcon(QMessageBox.Icon.Warning)
@@ -2427,6 +2794,189 @@ class MainWindow(QMainWindow):
         self._save_progress()
         self._update_stats()
         self.board.setFocus()
+
+
+def achievement_medal(index, tier, earned):
+    """Original seal medallions rendered from vector geometry; no external images."""
+    glyphs = '初陣悔神百速步勇獨星鼎捷'
+    fill, edge = {'bronze': ('#A56A43', '#F1C18A'), 'silver': ('#677985', '#E4E9E8'),
+                  'gold': ('#A77A27', '#FFE3A1')}[tier]
+    if not earned:
+        fill, edge = '#9B9181', '#C9C0AE'
+    image = QPixmap(88, 88)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setBrush(c(fill))
+    painter.setPen(QPen(c(edge), 3))
+    path = QPainterPath()
+    path.moveTo(44, 4)
+    for x, y in ((75, 16), (83, 44), (69, 72), (44, 84), (19, 72), (5, 44), (13, 16)):
+        path.lineTo(x, y)
+    path.closeSubpath()
+    painter.drawPath(path)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(c(edge), 1.3))
+    painter.drawEllipse(QRectF(13, 13, 62, 62))
+    painter.setFont(font(27, True, True))
+    painter.drawText(QRectF(12, 10, 64, 64), int(Qt.AlignmentFlag.AlignCenter), glyphs[index])
+    painter.end()
+    return image
+
+
+class CampaignDialog(QDialog):
+    """A campaign uses a separate board and never touches the classic profile."""
+    def __init__(self, parent, difficulty, writable):
+        super().__init__(parent)
+        self.owner = parent
+        self.writable = writable
+        self.saved = False
+        self.save_error = False
+        self.clock = PreparationClock()
+        self.campaign = CampaignSession(difficulty, self.clock)
+        self.setWindowTitle(self.t('campaign_title'))
+        self.setStyleSheet(DIALOG_STYLE)
+        self.resize(740, 760)
+        layout = QVBoxLayout(self)
+        self.heading = QLabel()
+        self.heading.setFont(font(14, True))
+        self.heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.heading)
+        self.status = QLabel()
+        wrap_to_available_width(self.status)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.status)
+        self.board = BoardWidget(self.campaign.session.game, self)
+        self.board.set_language(parent.language)
+        self.board.set_animation_speed(parent.animation_speed)
+        self.board.setEnabled(False)
+        self.board.move_requested.connect(lambda i, dx, dy, count: self.move_group((i,), dx, dy, count))
+        self.board.group_move_requested.connect(self.move_group)
+        self.board.animation_settled.connect(self.refresh)
+        layout.addWidget(self.board, 1)
+        row = QHBoxLayout()
+        self.next_button = dark_button(self.t('campaign_next'), '#79532E', self)
+        self.next_button.clicked.connect(self.advance)
+        self.retry = dark_button(self.t('challenge_retry'), '#79532E', self)
+        self.retry.clicked.connect(lambda: self.save_result())
+        self.exit_button = dark_button(self.t('challenge_return'), '#79532E', self)
+        self.exit_button.clicked.connect(self.reject)
+        for button in (self.next_button, self.retry, self.exit_button):
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.next_button.hide()
+        self.retry.hide()
+        self.timer = QTimer(self)
+        self.timer.setInterval(100)
+        self.timer.timeout.connect(self.refresh)
+        self.finished.connect(lambda _code: self.timer.stop())
+        self.refresh()
+
+    def t(self, key, **kw):
+        return tr(self.owner.language, key, **kw)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.clock.anchor is None:
+            QTimer.singleShot(0, self.start_clock)
+
+    def start_clock(self):
+        if (self.isVisible() and self.clock.anchor is None
+                and self.campaign.poll() == CampaignStatus.ACTIVE):
+            self.clock.start()
+            self.timer.start()
+            self.refresh()
+            self.board.setFocus()
+
+    def move_group(self, indices, dx, dy, count):
+        if self.clock.anchor is None or self.campaign.poll() != CampaignStatus.ACTIVE:
+            return
+        session = self.campaign.session
+        positions = session.game.positions
+        if (not isinstance(indices, tuple)
+                or any(type(i) is not int or not 0 <= i < len(positions) for i in indices)):
+            return
+        before = {i: positions[i] for i in indices}
+        if session.move(indices, dx, dy, count):
+            self.board.hide_targets()
+            self.board.animate_group(before)
+        self.refresh()
+
+    def advance(self):
+        if self.board._motion.starts:
+            return
+        clock = PreparationClock()
+        if not self.campaign.advance(clock):
+            return
+        self.clock = clock
+        self.board.clear_animation()
+        self.board.clear_selection()
+        self.board.game = self.campaign.session.game
+        self.board.setEnabled(False)
+        self.refresh()
+        QTimer.singleShot(0, self.start_clock)
+
+    def save_result(self, refresh=True):
+        if self.saved or not self.writable or self.campaign.poll() != CampaignStatus.SUCCESS:
+            return
+        if not self.owner._records_writable or self.owner._progress_lock is None:
+            self.save_error = True
+            if refresh:
+                self.refresh()
+            return
+        result = self.campaign.result
+        try:
+            CampaignRecords(self.owner.record_directory, result.difficulty).save_success(self.campaign)
+        except (OSError, ValueError):
+            self.save_error = True
+        else:
+            self.saved = True
+            self.save_error = False
+            self.owner._refresh_achievements()
+        if refresh:
+            self.refresh()
+
+    def refresh(self):
+        state = self.campaign.poll()
+        session = self.campaign.session
+        index = CAMPAIGN_PUZZLES.index(session.spec.puzzle) + 1
+        self.heading.setText(self.t('campaign_stage', stage=index, total=len(CAMPAIGN_PUZZLES),
+                                    puzzle=self.t('puzzle_' + session.spec.puzzle)))
+        parts = [self.t('challenge_' + session.spec.difficulty),
+                 self.t('challenge_remaining_time', remaining=self.owner._challenge_time(session.remaining_time)),
+                 self.t('challenge_remaining_steps', remaining=session.remaining_steps),
+                 self.t('challenge_' + session.status)]
+        if self.campaign.result:
+            result = self.campaign.result
+            ms = result.milliseconds
+            parts.append(self.t('campaign_total', steps=result.steps, time=f'{self.owner._challenge_time(ms//1000)}.{ms%1000:03}'))
+            if not self.saved and not self.save_error and self.writable:
+                self.save_result(refresh=False)
+        if not self.writable:
+            parts.append(self.t('challenge_readonly'))
+        if self.save_error:
+            parts.append(self.t('challenge_record_error'))
+        self.status.setText(' · '.join(parts))
+        self.board.challenge_budget = session.remaining_steps
+        if state != CampaignStatus.ACTIVE:
+            self.timer.stop()
+            if self.board._selected:
+                self.board.clear_selection()
+            self.board._pressed_index = self.board._pressed_pos = self.board._preview = None
+            self.board.hide_targets()
+        self.board.setEnabled(self.clock.anchor is not None and state == CampaignStatus.ACTIVE)
+        self.next_button.setVisible(state == CampaignStatus.BETWEEN and not self.board._motion.starts)
+        self.retry.setVisible(self.save_error and self.writable)
+        self.board.update()
+
+    def reject(self):
+        state = self.campaign.poll()
+        if state in (CampaignStatus.ACTIVE, CampaignStatus.BETWEEN) or self.save_error:
+            if not self.owner._confirm_discard(self.t('campaign_title'), self.t('challenge_unsaved_confirm' if self.save_error else 'challenge_leave_confirm')):
+                return
+        self.campaign.abandon()
+        self.timer.stop()
+        super().reject()
 
 
 def run() -> int:

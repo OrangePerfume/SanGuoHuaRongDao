@@ -149,7 +149,9 @@ class PuzzleGuiTests(unittest.TestCase):
                     self.assertTrue(win.puzzle_actions['encirclement'].isChecked())
                     self.assertEqual(len(win.puzzle_menu.actions()), len(PUZZLES))
                     self.assertTrue(win.puzzle_button.isVisible())
-                    self.assertEqual(win.puzzle_button.toolTip(), tr(language, 'puzzle_encirclement'))
+                    self.assertEqual(win.puzzle_button.toolTip(), tr(language, 'puzzle_select_tooltip', name=tr(language, 'puzzle_encirclement')))
+                    self.assertEqual(sum(action.isChecked() for action in win.puzzle_actions.values()), 1)
+                    self.assertTrue(all('✓' not in action.text() for action in win.puzzle_actions.values()))
                     self.assertEqual(win.side_scroll.horizontalScrollBar().maximum(), 0)
                     for label in (win.title_label, win.subtitle_label):
                         self.assertLessEqual(label.fontMetrics().horizontalAdvance(label.text()), label.contentsRect().width()+2)

@@ -20,7 +20,9 @@ class LanguageGuiTests(unittest.TestCase):
             self.assertEqual(len(win.language_menu.actions()), 3)
             win.language_actions['en'].trigger()
             self.assertEqual(win.language, 'en')
-            self.assertIn('Language', win.language_button.text())
+            self.assertEqual(win.language_button.text(), '')
+            self.assertIn('Language', win.language_button.toolTip())
+            self.assertFalse(win.language_button.icon().isNull())
             self.assertIn('Three Kingdoms', win.windowTitle())
             self.assertEqual(win.reset_button.text(), 'Restart')
             self.assertEqual(win.pause_button.text(), 'Pause game')
@@ -118,7 +120,16 @@ class LanguageGuiTests(unittest.TestCase):
                         self.assertTrue(all(x.wordWrap() for x in win.help_labels))
                         self.assertTrue(all(x.text().strip() for x in win.help_labels))
                         self.assertTrue(win.footer_label.wordWrap())
-                        self.assertTrue(win.language_button.isVisible())
+                        toolbar = (win.puzzle_button, win.language_button,
+                                   win.settings_button, win.about_button)
+                        for button in toolbar:
+                            self.assertTrue(button.isVisible())
+                            self.assertEqual(button.text(), '')
+                            self.assertFalse(button.icon().isNull())
+                            self.assertTrue(button.toolTip())
+                            self.assertTrue(button.accessibleName())
+                            self.assertEqual((button.width(), button.height()), (44, 42))
+                        self.assertTrue(win.language_actions[locale].isChecked())
         finally:
             win.close()
 

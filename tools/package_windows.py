@@ -5,6 +5,8 @@ import argparse
 from importlib import metadata
 from pathlib import Path
 import shutil
+import os
+import tempfile
 import sys
 from zipfile import ZipFile, ZIP_DEFLATED
 
@@ -99,12 +101,23 @@ def package(executable: Path, stage: Path, archive: Path, tag: str, notices: str
     (stage / NAMES[1]).write_text(readme(tag), encoding='utf-8')
     (stage / NAMES[2]).write_text(notices, encoding='utf-8')
     archive.parent.mkdir(parents=True, exist_ok=True)
-    with ZipFile(archive, 'w', ZIP_DEFLATED) as z:
-        for name in NAMES:
-            z.write(stage / name, name)
-    with ZipFile(archive) as z:
-        if tuple(z.namelist()) != NAMES or z.testzip() is not None:
-            raise RuntimeError('Invalid Windows ZIP')
+    # Never expose a partially written or unverified release archive.
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=archive.parent, prefix='.release-',
+                                         suffix='.tmp', delete=False) as handle:
+            tmp = Path(handle.name)
+        with ZipFile(tmp, 'w', ZIP_DEFLATED) as z:
+            for name in NAMES:
+                z.write(stage / name, name)
+        with ZipFile(tmp) as z:
+            if tuple(z.namelist()) != NAMES or z.testzip() is not None:
+                raise RuntimeError('Invalid Windows ZIP')
+        os.replace(tmp, archive)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
 
 
 def main() -> None:
