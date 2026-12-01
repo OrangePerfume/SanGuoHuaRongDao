@@ -1,19 +1,23 @@
 """三国华容道 Windows EXE 入口。"""
+import os
 import sys
-from huarongdao.gui import run
+import traceback
 
 
 def smoke_test() -> int:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from pathlib import Path
     from tempfile import TemporaryDirectory
     from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import QApplication
     from shiboken6 import delete
-    from huarongdao.gui import ASSETS, PORTRAITS, MainWindow
+    from huarongdao.gui import ASSETS, PORTRAITS, MainWindow, font
     from huarongdao.hint import format_hint
     from huarongdao.puzzles import PUZZLES
 
     app = QApplication([])
+    app.setFont(font(11))  # Match the normal game startup font.
+    app.setQuitOnLastWindowClosed(False)
     window = None
     try:
         for path in [ASSETS / 'wood_board.jpg', ASSETS / 'wood_dark.jpg', ASSETS / 'red_cliffs.jpg',
@@ -41,10 +45,19 @@ def smoke_test() -> int:
                     raise RuntimeError(f'Window render failed: {language} {width}x{height}')
                 if not window.board.rect().contains(window.selected_info.geometry()):
                     raise RuntimeError(f'Selection plaque outside board area: {language}')
+                for button in (window.stats_button, window.achievement_button,
+                               window.challenge_button, window.challenge_overview):
+                    rect, _, _, bounds = button.text_layout()
+                    if bounds.width() > rect.width() or bounds.height() > rect.height():
+                        raise RuntimeError(f'Feature button text overflow: {language} {width}x{height}: {button.text()}')
                 for scroll in (window.side_scroll, window.help_scroll):
                     if (scroll.horizontalScrollBar().maximum() != 0
                             or scroll.widget().width() > scroll.viewport().width()):
-                        raise RuntimeError(f'Horizontal overflow: {language} {width}x{height} {scroll.objectName()}')
+                        raise RuntimeError(
+                            f'Horizontal overflow: {language} {width}x{height} {scroll.objectName()} '
+                            f'(window={window.width()}x{window.height()}, '
+                            f'content={scroll.widget().width()}, viewport={scroll.viewport().width()}, '
+                            f'range={scroll.horizontalScrollBar().maximum()})')
         window.clear_hint_button.click()
         if window.board.solution_hint is not None:
             raise RuntimeError('Next-move hint did not clear')
@@ -97,6 +110,28 @@ def smoke_test() -> int:
                 window._leave_challenge()
             if window.game is not classic or window.game.steps:
                 raise RuntimeError('Classic progress isolation failed')
+            from huarongdao.achievements import AchievementStore
+            from huarongdao.campaign import CampaignRecords, CampaignSession, CampaignStatus
+            from huarongdao.gui import achievement_medal
+            if not {'step_master', 'dual_master', 'no_regret', 'three_stars'} <= AchievementStore(td).load():
+                raise RuntimeError('Challenge achievements were not persisted')
+            if achievement_medal(0, 'bronze', True).isNull():
+                raise RuntimeError('Achievement medal rendering failed')
+            campaign = CampaignSession('standard', lambda: 0.0)
+            for i in range(3):
+                session = campaign.session
+                for move in shortest_path(session.game.positions):
+                    index = index_for_solver_move(session.game.positions, move)
+                    if not session.move((index,), move.target % 4 - move.source % 4, move.target // 4 - move.source // 4):
+                        raise RuntimeError('Campaign move failed')
+                if i < 2 and not campaign.advance():
+                    raise RuntimeError('Campaign advance failed')
+            if campaign.poll() != CampaignStatus.SUCCESS:
+                raise RuntimeError('Campaign completion failed')
+            CampaignRecords(td, 'standard').save_success(campaign)
+            window._refresh_achievements()
+            if 'campaign' not in AchievementStore(td).load():
+                raise RuntimeError('Campaign achievement was not persisted')
             window.close()
         return 0
     finally:
@@ -109,5 +144,43 @@ def smoke_test() -> int:
         delete(app)
 
 
+def smoke_entry() -> int:
+    """A frozen windowed program has no reliable stderr; save diagnostics."""
+    from pathlib import Path
+    log = os.environ.get('HRD_SMOKE_LOG')
+    callback_errors = []
+    previous_hook = sys.excepthook
+
+    def capture_callback(exc_type, value, tb):
+        callback_errors.append(''.join(traceback.format_exception(exc_type, value, tb)))
+
+    sys.excepthook = capture_callback
+    try:
+        code = smoke_test()
+        message = f'EXE_SMOKE: exit={code}\n'
+    except Exception:
+        code = 1
+        message = traceback.format_exc()
+    finally:
+        sys.excepthook = previous_hook
+    if callback_errors:
+        code = 1
+        message = ('Qt callback exception(s):\n' + '\n'.join(callback_errors)
+                   + '\n' + ('EXE_SMOKE: exit=1\n' if message == 'EXE_SMOKE: exit=0\n' else message))
+    if log:
+        try:
+            Path(log).write_text(message, encoding='utf-8')
+        except OSError:
+            code = 1
+            if sys.stderr is not None:
+                traceback.print_exc()
+    if code and sys.stderr is not None:
+        print(message, file=sys.stderr, flush=True)
+    return code
+
+
 if __name__ == '__main__':
-    raise SystemExit(smoke_test() if sys.argv[1:] == ['--smoke-test'] else run())
+    if sys.argv[1:] == ['--smoke-test']:
+        raise SystemExit(smoke_entry())
+    from huarongdao.gui import run
+    raise SystemExit(run())

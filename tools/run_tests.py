@@ -75,6 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     os.chdir(PROJECT)
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
     errors: list[str] = []
     initial_excepthook = sys.excepthook

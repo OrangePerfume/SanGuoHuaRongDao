@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 import unittest
+from unittest.mock import patch
 
 from huarongdao import __version__
 from tools.package_windows import NAMES, package
@@ -50,9 +51,25 @@ class WindowsPackageTests(unittest.TestCase):
             source = (ROOT / path).read_text(encoding='utf-8')
             self.assertIn('--onefile', source)
             self.assertNotIn('--onedir', source)
-            self.assertIn('tools/package_windows.py', source)
             self.assertIn('tools/check_frozen.py', source)
-            self.assertLess(source.index('tools/check_frozen.py'), source.index('tools/package_windows.py'))
+            if path == 'build.cmd':
+                self.assertNotIn('tools/package_windows.py', source)
+            else:
+                self.assertIn('tools/package_windows.py', source)
+                self.assertLess(source.index('tools/check_frozen.py'), source.index('tools/package_windows.py'))
             self.assertIn('tools/run_tests.py --require-qt', source)
         for license_name in ('GPL-3.txt', 'LGPL-3.txt'):
             self.assertGreater((ROOT / 'tools/licenses' / license_name).stat().st_size, 5000)
+
+    def test_failed_zip_validation_preserves_existing_archive(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            exe = root / 'game.exe'
+            exe.write_bytes(b'MZ')
+            archive = root / 'release.zip'
+            archive.write_bytes(b'previous archive')
+            with patch('tools.package_windows.ZipFile.testzip', return_value=NAMES[0]):
+                with self.assertRaisesRegex(RuntimeError, 'Invalid Windows ZIP'):
+                    package(exe, root / 'stage', archive, f'v{__version__}', 'notice')
+            self.assertEqual(archive.read_bytes(), b'previous archive')
+            self.assertEqual(list(root.glob('.release-*.tmp')), [])

@@ -1,22 +1,37 @@
 [简体中文](../../README.md) · [繁體中文](../../docs/zh-TW/README.md) · [English](../../docs/en/README.md)
 
-# Three Kingdoms Klotski (V0.11.0)
+# Three Kingdoms Klotski (V0.12.0)
 
 [![Windows CI](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml/badge.svg)](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml) [![MIT License](https://img.shields.io/badge/license-MIT-yellow.svg)](../../LICENSE)
 
 A fully offline sliding-block puzzle for **Windows 10 / 11**, featuring the classic *Heng Dao Li Ma* layout, a richly colored wooden board, and Three Kingdoms character illustrations. It brings back the **gameplay**, not the monochrome display.
 
-**Version: 0.11.0.** Dual and no-regret challenges with star ratings.
+**Version: 0.12.0.** Achievements, campaigns and a unified interface.
 
-Settings controls background dimming, animation speed and language. The selection plaque is beside the board; multi-selection retains full names. The hint card displays recommendations and has a separate clear button. Gameplay instructions can be expanded or collapsed.
+Settings controls background dimming, board opacity and animation speed; the language menu remains in the header. The selection plaque is beside the board; multi-selection retains full names. The hint card displays recommendations and has a separate clear button. Gameplay instructions can be expanded or collapsed.
 
 ![Static preview assembled from project artwork, not a running Windows screenshot](../../PREVIEW.png)
 
 > This is a static preview assembled from project artwork. The game UI and documentation both support Simplified Chinese, Traditional Chinese, and English in one Windows EXE.
 
+## Achievements and campaigns
+
+- Add 12 local achievements with bronze, silver and gold seal medallions, unlock progress, qualifying historical records and unlock notices.
+- Add a three-stage campaign (First to the Goal, Side by Side, Heng Dao Li Ma) in four difficulty levels, with independent dual limits per stage. Any failure ends the run; between-stage waiting is excluded.
+- Save campaign total moves and time separately, ranked by moves then time, only after completing all stages. Classic and ordinary challenge scores are unaffected.
+- Use separate versioned achievement and campaign files, atomic writes and the existing single-writer lock. Invalid files are preserved; missing historical behavior is not invented.
+- Keep the main language menu; move animation speed into Settings with background dimming and Restore defaults.
+- Separate puzzle progress from game and achievement features with four equally styled buttons in a two-by-two grid.
+- Unify dialog, settings, table, progress bar, button and scrollbar styles with the warm Red Cliffs palette; compact alternating challenge-record rows.
+- Fix horizontal overflow from two-column feature buttons in narrow English windows with adaptive text wrapping; run build tests and executable smoke checks offscreen and retain diagnostic logs.
+- Isolate previous build outputs; local builds produce only the EXE, while GitHub Release retains atomic ZIP packaging and validation; strengthen packaged smoke-test callback diagnostics and stop campaign timers when a stage ends.
+- Local builds report each stage and its failure exit code, pause by default to keep diagnostics visible, and support `--no-pause` for unattended builds.
+- Replace header controls with icon-only buttons and themed tooltips, show the current language in the tooltip and menu, and distinguish the selected puzzle checkmark from a completed-puzzle text suffix.
+- Add adjustable board-surface opacity (0–100%) with live preview, cancel restoration and persisted settings; pieces, frame and text remain opaque.
+
 ## Interface language
 
-- Use the **Language** button in the upper-right corner to choose **简体中文 / 繁體中文 / English**.
+- Use the **globe icon** in the upper-right corner to choose **简体中文 / 繁體中文 / English**.
 - Board labels, character names, controls, help, records, and dialogs change instantly, without restarting the game.
 - Simplified Chinese is the default; your last selection is saved. Changing language does not reset the puzzle, undo history, timer, or animation speed.
 
@@ -73,12 +88,12 @@ If saving fails on exit, retry, exit without saving, or cancel. After explicit c
 - **Group undo**: One synchronized movement is undone as a single action; the step count remains the number of pieces times the number of cells moved.
 
 - **Smooth animation**: Rapid successive moves continue from each piece’s current displayed position; undo also animates back smoothly.
-- **Animation speed**: Choose Slow, Normal, or Fast in the right-hand control panel. The preference persists across launches.
+- **Animation speed**: Choose Slow, Normal, or Fast in Settings. The preference persists across launches.
 - **Help panel layout**: The right-side instructions are grouped and wrap automatically; scroll within the panel to read everything in a smaller window.
 
 ## Download and run
 
-Download the version-matched `SanGuoHuaRongDao-v0.11.0-win-x64.zip` from [GitHub Releases](https://github.com/OrangePerfume/SanGuoHuaRongDao/releases). Extract the entire ZIP, then run:
+Download the version-matched `SanGuoHuaRongDao-v0.12.0-win-x64.zip` from [GitHub Releases](https://github.com/OrangePerfume/SanGuoHuaRongDao/releases). Extract the entire ZIP, then run:
 
 `SanGuoHuaRongDao.exe`
 
@@ -96,7 +111,7 @@ py -3.12 -m venv .venv
 .venv\Scripts\python main.py
 ```
 
-Run `build.cmd` from the repository root to install build dependencies, execute the tests, and produce `dist\SanGuoHuaRongDao.exe`. Installing dependencies for the first time requires network access. The build reports measured sizes for the EXE and full distribution folder; the release workflow also measures the ZIP archive.
+Run `build.cmd` from the repository root to install build dependencies, execute the tests, and produce `dist\SanGuoHuaRongDao.exe`. Installing dependencies for the first time requires network access. Local builds produce only the EXE and report its measured size; the GitHub Release workflow creates and validates the release ZIP.
 
 ## Project layout and verification
 
