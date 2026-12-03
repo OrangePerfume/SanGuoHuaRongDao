@@ -2,6 +2,7 @@
 import os
 import sys
 import traceback
+from datetime import date
 
 
 def smoke_test() -> int:
@@ -11,7 +12,7 @@ def smoke_test() -> int:
     from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import QApplication
     from shiboken6 import delete
-    from huarongdao.gui import ASSETS, PORTRAITS, MainWindow, font
+    from huarongdao.gui import ASSETS, PORTRAITS, MainWindow, RandomPuzzleDialog, font
     from huarongdao.hint import format_hint
     from huarongdao.puzzles import PUZZLES
 
@@ -92,24 +93,38 @@ def smoke_test() -> int:
             window._undo()
             if window.game.steps or window.profile.stats['classic']['undos'] != 1:
                 raise RuntimeError('Restored undo or statistics failed')
-            from huarongdao.challenge import ChallengeSpec
+            from huarongdao.challenge import ChallengeSpec, DailyChallengeSpec
             from huarongdao.challenge_records import ChallengeRecords
-            from huarongdao.core import shortest_path, index_for_solver_move
+            from huarongdao.core import BOARD_W, shortest_path, index_for_solver_move
             classic = window.game
-            for mode, difficulty in (('steps', 'extreme'), ('dual', 'extreme'), ('no_regret', 'standard')):
-                spec = ChallengeSpec('first_arrival', mode, difficulty)
+            specs = [ChallengeSpec('first_arrival', mode, difficulty)
+                     for mode, difficulty in (('steps', 'extreme'), ('dual', 'extreme'), ('no_regret', 'standard'))]
+            specs.append(DailyChallengeSpec(date(2024, 2, 29)))
+            for spec in specs:
                 if not window._start_challenge(spec):
                     raise RuntimeError('Challenge setup failed')
                 for move in shortest_path(window.game.positions):
                     index = index_for_solver_move(window.game.positions, move)
-                    window._make_move(index, move.target % 4 - move.source % 4, move.target // 4 - move.source // 4, 1)
+                    window._make_move(index, move.target % BOARD_W - move.source % BOARD_W,
+                                      move.target // BOARD_W - move.source // BOARD_W, 1)
                 if (window.challenge.status != 'success' or not window._challenge_saved
-                        or ChallengeRecords(Path(td), spec).load().get('steps') != 47):
+                        or ChallengeRecords(Path(td), spec).load().get('steps') != spec.layout.minimum_steps):
                     window._leave_challenge()
                     raise RuntimeError('Challenge settlement failed')
                 window._leave_challenge()
             if window.game is not classic or window.game.steps:
                 raise RuntimeError('Classic progress isolation failed')
+            practice = RandomPuzzleDialog(window)
+            try:
+                practice.hint()
+                hint = practice.board.solution_hint
+                if hint is None or hint.remaining != practice.game.layout.minimum_steps:
+                    raise RuntimeError('Random puzzle hint failed')
+                practice.move((hint.piece,), hint.dx, hint.dy, 1)
+                if practice.game.steps != 1 or window.game.steps:
+                    raise RuntimeError('Random puzzle move or classic state isolation failed')
+            finally:
+                delete(practice)
             from huarongdao.achievements import AchievementStore
             from huarongdao.campaign import CampaignRecords, CampaignSession, CampaignStatus
             from huarongdao.gui import achievement_medal

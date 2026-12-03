@@ -2,6 +2,12 @@
 
 # Changelog
 
+## V0.13.0 — 2026-12-03
+
+- Add an offline daily challenge with a shared puzzle for each calendar date, retries, star ratings, and a separate daily best.
+- Add random puzzles in four difficulty levels based on the minimum number of single-cell moves, with hints, undo, and a new-puzzle action.
+- Integrate both features into all three languages and preserve classic saves when switching modes.
+
 ## V0.12.0 — 2026-11-30
 
 - Add 12 local achievements with bronze, silver and gold seal medallions, unlock progress, qualifying historical records and unlock notices.

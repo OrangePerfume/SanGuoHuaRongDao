@@ -6,9 +6,8 @@ import os
 from pathlib import Path
 import tempfile
 
-from .challenge import ChallengeSession, ChallengeSpec, ChallengeStatus, stars_for
+from .challenge import ChallengeSession, ChallengeSpec, ChallengeStatus, DailyChallengeSpec, stars_for
 from .core import won
-from .puzzles import PUZZLES
 
 MAX_BYTES = 4096
 MAX_MS = 10 * 365 * 24 * 60 * 60 * 1000
@@ -30,14 +29,21 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 class ChallengeRecords:
     """Caller must hold the application's existing progress.lock to write."""
-    def __init__(self, directory: Path, spec: ChallengeSpec):
+    def __init__(self, directory: Path, spec: ChallengeSpec | DailyChallengeSpec):
         self.spec = spec
-        self.path = Path(directory) / f'challenge-r{spec.rule_version}-{spec.puzzle}-{spec.mode}-{spec.difficulty}.json'
+        if isinstance(spec, DailyChallengeSpec):
+            filename = f'challenge-daily-r{spec.rule_version}-{spec.day.isoformat()}.json'
+        else:
+            filename = f'challenge-r{spec.rule_version}-{spec.puzzle}-{spec.mode}-{spec.difficulty}.json'
+        self.path = Path(directory) / filename
 
     def _identity(self) -> dict:
-        return {'schema': 2, 'rule_version': self.spec.rule_version,
-                'puzzle': self.spec.puzzle, 'mode': self.spec.mode,
-                'difficulty': self.spec.difficulty}
+        identity = {'schema': 2, 'rule_version': self.spec.rule_version,
+                    'puzzle': self.spec.puzzle, 'mode': self.spec.mode,
+                    'difficulty': self.spec.difficulty}
+        if isinstance(self.spec, DailyChallengeSpec):
+            identity['date'] = self.spec.day.isoformat()
+        return identity
 
     def _validate(self, data: object) -> dict[str, int]:
         if (not isinstance(data, dict) or type(data.get('schema')) is not int
@@ -45,7 +51,7 @@ class ChallengeRecords:
                 or any(data.get(k) != v for k, v in self._identity().items())):
             raise InvalidChallengeRecord('Unknown challenge record format')
         steps, ms = data.get('steps'), data.get('milliseconds')
-        if (type(steps) is not int or not PUZZLES[self.spec.puzzle].minimum_steps <= steps <= MAX_STEPS
+        if (type(steps) is not int or not self.spec.layout.minimum_steps <= steps <= MAX_STEPS
                 or type(ms) is not int or not 0 <= ms <= MAX_MS
                 or (self.spec.step_limit is not None and steps > self.spec.step_limit)
                 or (self.spec.time_limit is not None and ms >= self.spec.time_limit * 1000)):

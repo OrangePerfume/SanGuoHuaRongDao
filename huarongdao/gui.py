@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -28,9 +28,13 @@ from .campaign import CAMPAIGN_PUZZLES, CampaignSession, CampaignRecords, Campai
 from .core import (BOARD_W, BOARD_H, PIECES, display_hint_rectangles,
                    occupied_by, shifted_group, target_for_click, destination_footprints)
 from .model import GameModel
-from .challenge import ChallengeSession, ChallengeSpec, AVAILABLE_MODES, DIFFICULTIES, difficulties_for, stars_for
+from .challenge import (
+    AVAILABLE_MODES, DIFFICULTIES, ChallengeSession, ChallengeSpec, DailyChallengeSpec,
+    difficulties_for, stars_for,
+)
 from .challenge_records import ChallengeRecords, InvalidChallengeRecord
 from .challenge_ui import PreparationClock, archive_invalid_record, read_challenge_overview
+from .generated_puzzles import difficulty_for_steps, random_puzzle
 from .hint import NextMove, next_move, format_hint
 from .motion import ANIMATION_DURATIONS_MS, MotionTrack
 from .records import RecordStore
@@ -167,6 +171,7 @@ class BoardWidget(QWidget):
         super().__init__(parent)
         self.game = game
         self.language = DEFAULT_LANGUAGE
+        self.title_key: str | None = None
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.setMinimumSize(500, 520)
@@ -481,9 +486,9 @@ class BoardWidget(QWidget):
         painter.drawRoundedRect(plaque_rect, 10, 10)
         painter.setPen(c("#F1D7A3"))
         painter.setFont(font(13 if self.language == 'en' else 15, True))
-        painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter,
-                         tr(self.language, "board_title") if self.game.puzzle_id == "classic"
-                         else tr(self.language, "puzzle_" + self.game.puzzle_id))
+        title_key = self.title_key or ("board_title" if self.game.puzzle_id == "classic"
+                                       else "puzzle_" + self.game.puzzle_id)
+        painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, tr(self.language, title_key))
         # 底部出口：两格宽位置
         exit_rect = QRectF(x0+unit, y0+5*unit+12, 2*unit, 27)
         painter.setBrush(c("#D4A15C"))
@@ -1050,6 +1055,9 @@ class MainWindow(QMainWindow):
             self.puzzle_group.addAction(action)
             self.puzzle_menu.addAction(action)
             self.puzzle_actions[puzzle_id] = action
+        self.puzzle_menu.addSeparator()
+        self.random_puzzle_action = self.puzzle_menu.addAction('')
+        self.random_puzzle_action.triggered.connect(self._open_random_puzzle)
         self.puzzle_button.setMenu(self.puzzle_menu)
         self.puzzle_menu.aboutToShow.connect(self._refresh_puzzle_labels)
         titlebar.addWidget(self.puzzle_button)
@@ -1611,6 +1619,9 @@ class MainWindow(QMainWindow):
         buttons.rejected.connect(dialog.reject)
         campaign_button = dark_button(t('campaign_title'), '#79532E', dialog)
         campaign_button.clicked.connect(lambda: dialog.done(2))
+        daily_button = dark_button(t('challenge_daily'), '#79532E', dialog)
+        daily_button.clicked.connect(lambda: dialog.done(3))
+        layout.addWidget(daily_button)
         layout.addWidget(campaign_button)
         layout.addWidget(buttons)
         choice = self._exec_preferences_dialog(dialog)
@@ -1618,8 +1629,30 @@ class MainWindow(QMainWindow):
             self._start_challenge(chosen())
         elif choice == 2:
             self._open_campaign()
+        elif choice == 3:
+            self._choose_daily_challenge()
 
-    def _start_challenge(self, spec: ChallengeSpec, clock=None) -> bool:
+    def _choose_daily_challenge(self) -> None:
+        if self.challenge is not None or self._challenge_transition:
+            return
+        spec = DailyChallengeSpec(date.today())
+        t = lambda key, **kwargs: tr(self.language, key, **kwargs)
+        details = [
+            self._challenge_caption(spec),
+            t('puzzle_minimum', steps=spec.layout.minimum_steps),
+            t('daily_rules'),
+        ]
+        best, read_error, _ = self._read_challenge_best(ChallengeRecords(self.record_directory, spec))
+        if read_error:
+            details.append(t('challenge_read_error'))
+        elif best:
+            details.append(self._challenge_best_text(best, spec))
+        else:
+            details.append(t('challenge_no_best'))
+        if self._confirm_discard(t('challenge_daily'), '\n\n'.join(details)):
+            self._start_challenge(spec)
+
+    def _start_challenge(self, spec: ChallengeSpec | DailyChallengeSpec, clock=None) -> bool:
         if self._challenge_transition:
             return False
         self._challenge_transition = True
@@ -1629,7 +1662,7 @@ class MainWindow(QMainWindow):
             self._challenge_transition = False
             self._queue_win_dialog()
 
-    def _prepare_challenge(self, spec: ChallengeSpec, clock=None) -> bool:
+    def _prepare_challenge(self, spec: ChallengeSpec | DailyChallengeSpec, clock=None) -> bool:
         t = lambda key: tr(self.language, key)
         writable = self._records_writable and self._progress_lock is not None
         if not writable and not self._confirm_discard(t('challenge_title'), t('challenge_readonly_confirm')):
@@ -1668,6 +1701,7 @@ class MainWindow(QMainWindow):
         self.challenge = ChallengeSession(spec, ready_clock)
         self.game = self.challenge.game
         self.board.game = self.game
+        self.board.title_key = 'challenge_daily' if isinstance(spec, DailyChallengeSpec) else None
         self._challenge_saved = False
         self._challenge_read_error = read_error
         self._challenge_invalid_record = invalid
@@ -1712,6 +1746,7 @@ class MainWindow(QMainWindow):
         self.game = self._classic_game
         self._classic_game = None
         self.board.game = self.game
+        self.board.title_key = None
         self._new_best = self._classic_new_best
         self._load_best()
         self._reset_board_display()
@@ -1726,6 +1761,12 @@ class MainWindow(QMainWindow):
         if spec.step_limit is not None:
             lines.append(t('challenge_limit_steps', limit=spec.step_limit))
         return lines or [t('challenge_unrestricted')]
+
+    def _challenge_caption(self, spec: ChallengeSpec | DailyChallengeSpec) -> str:
+        t = lambda key, **kwargs: tr(self.language, key, **kwargs)
+        difficulty = t('challenge_unrestricted' if spec.mode == 'no_regret' else 'challenge_' + spec.difficulty)
+        mode = t('daily_date', date=spec.day.isoformat()) if isinstance(spec, DailyChallengeSpec) else t('challenge_' + spec.mode)
+        return f'{mode} · {difficulty}'
 
     def _challenge_rating(self, spec, steps, ms):
         stars = stars_for(spec, steps, ms)
@@ -1788,7 +1829,8 @@ class MainWindow(QMainWindow):
                 snapshot = self.challenge.result
                 if improved:
                     self._challenge_best = {'steps': snapshot.steps, 'milliseconds': snapshot.milliseconds}
-                self._refresh_achievements()
+                if isinstance(snapshot.spec, ChallengeSpec):
+                    self._refresh_achievements()
         self._challenge_error = self._challenge_read_error or self._challenge_write_error
 
     def _refresh_challenge(self) -> None:
@@ -1829,7 +1871,7 @@ class MainWindow(QMainWindow):
         self.time_label.setText(self._challenge_time(elapsed))
         spec = session.spec
         remaining_time, remaining_steps = session.remaining_time, session.remaining_steps
-        text = t('challenge_' + spec.mode) + ' · ' + t('challenge_unrestricted' if spec.mode == 'no_regret' else 'challenge_' + spec.difficulty)
+        text = self._challenge_caption(spec)
         if remaining_time is not None:
             text += '\n' + t('challenge_remaining_time', remaining=self._challenge_time(remaining_time))
         if remaining_steps is not None:
@@ -1896,10 +1938,12 @@ class MainWindow(QMainWindow):
         heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(heading)
         ms = snapshot.milliseconds
-        details = [t('puzzle_' + snapshot.spec.puzzle), t('challenge_' + snapshot.spec.mode) + ' · ' + t('challenge_unrestricted' if snapshot.spec.mode == 'no_regret' else 'challenge_' + snapshot.spec.difficulty),
+        spec = snapshot.spec
+        puzzle_title = t('challenge_daily' if isinstance(spec, DailyChallengeSpec) else 'puzzle_' + spec.puzzle)
+        details = [puzzle_title, self._challenge_caption(spec),
                    t('challenge_result', steps=snapshot.steps, time=f'{self._challenge_time(ms//1000)}.{ms%1000:03}'),
-                   *self._challenge_limits(snapshot.spec),
-                   t('challenge_minimum', steps=PUZZLES[snapshot.spec.puzzle].minimum_steps)]
+                   *self._challenge_limits(spec),
+                   t('challenge_minimum', steps=spec.layout.minimum_steps)]
         if snapshot.status == 'success':
             rating = QLabel(self._challenge_rating(snapshot.spec, snapshot.steps, ms))
             rating.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -2394,6 +2438,25 @@ class MainWindow(QMainWindow):
         self._exec_preferences_dialog(campaign)
         self._update_stats()
 
+    def _open_random_puzzle(self) -> None:
+        if self.challenge is not None or self._challenge_transition:
+            return
+        was_running = self.game.running
+        if was_running:
+            self.game.toggle_pause()
+            self._update_stats()
+        try:
+            dialog = RandomPuzzleDialog(self)
+            try:
+                self._exec_preferences_dialog(dialog)
+            finally:
+                dialog.deleteLater()
+        finally:
+            if was_running:
+                self.game.toggle_pause()
+                self._update_stats()
+            self.board.setFocus()
+
     def _open_achievements(self) -> None:
         if self.challenge is not None:
             return
@@ -2653,9 +2716,10 @@ class MainWindow(QMainWindow):
             self._update_stats()
 
     def _refresh_puzzle_labels(self) -> None:
-        puzzle = PUZZLES[self.game.puzzle_id]
+        puzzle = self.game.layout
         t = lambda key, **kwargs: tr(self.language, key, **kwargs)
-        name = t('puzzle_' + puzzle.id)
+        name = t(self.board.title_key or 'puzzle_' + puzzle.id)
+        self.random_puzzle_action.setText(t('random_puzzle'))
         self.puzzle_button.setToolTip(t('puzzle_select_tooltip', name=name))
         self.puzzle_button.setAccessibleName(t('puzzle_select_tooltip', name=name))
         self.chapter_header.setText(t('chapter_title') if puzzle.id == 'classic' else name)
@@ -2822,6 +2886,129 @@ def achievement_medal(index, tier, earned):
     painter.drawText(QRectF(12, 10, 64, 64), int(Qt.AlignmentFlag.AlignCenter), glyphs[index])
     painter.end()
     return image
+
+
+class RandomPuzzleDialog(QDialog):
+    """An independent practice board with the standard movement and hints."""
+    def __init__(self, parent: MainWindow):
+        super().__init__(parent)
+        self.owner = parent
+        self.game = GameModel()
+        self.setWindowTitle(self.t('random_puzzle'))
+        self.resize(720, 760)
+        layout = QVBoxLayout(self)
+        controls = QHBoxLayout()
+        self.difficulty = QComboBox(self)
+        for level in DIFFICULTIES:
+            self.difficulty.addItem(self.t('challenge_' + level), level)
+        self.difficulty.setCurrentIndex(1)
+        controls.addWidget(QLabel(self.t('challenge_difficulty'), self))
+        controls.addWidget(self.difficulty)
+        next_button = dark_button(self.t('random_next'), '#79532E', self)
+        next_button.clicked.connect(self.new_puzzle)
+        controls.addWidget(next_button)
+        controls.addStretch()
+        layout.addLayout(controls)
+
+        self.status = QLabel(self)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        wrap_to_available_width(self.status)
+        layout.addWidget(self.status)
+        self.board = BoardWidget(self.game, self)
+        self.board.title_key = 'random_puzzle'
+        self.board.set_language(parent.language)
+        self.board.set_animation_speed(parent.animation_speed)
+        self.board.set_board_opacity(parent.board_opacity)
+        self.board.move_requested.connect(lambda index, dx, dy, count: self.move((index,), dx, dy, count))
+        self.board.group_move_requested.connect(self.move)
+        self.board.animation_settled.connect(self.refresh)
+        layout.addWidget(self.board, 1)
+        self.hint_text = QLabel(self)
+        wrap_to_available_width(self.hint_text)
+        self.hint_text.hide()
+        layout.addWidget(self.hint_text)
+
+        actions = QHBoxLayout()
+        self.undo_button = dark_button(self.t('undo'), '#79532E', self)
+        self.undo_button.clicked.connect(self.undo)
+        self.hint_button = dark_button(self.t('solution_button'), '#79532E', self)
+        self.hint_button.clicked.connect(self.hint)
+        exit_button = QPushButton(self.t('challenge_return'), self)
+        exit_button.clicked.connect(self.reject)
+        for button in (self.undo_button, self.hint_button, exit_button):
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        self.timer = QTimer(self, interval=250)
+        self.timer.timeout.connect(self.refresh)
+        self.finished.connect(self.timer.stop)
+        self.new_puzzle()
+        self.timer.start()
+
+    def t(self, key: str, **kwargs: object) -> str:
+        return tr(self.owner.language, key, **kwargs)
+
+    def _confirm_leave(self) -> bool:
+        return (not self.game.steps or self.game.finished
+                or self.owner._confirm_discard(self.t('random_puzzle'), self.t('random_leave_confirm')))
+
+    def new_puzzle(self) -> None:
+        if not self._confirm_leave():
+            return
+        self.game.select_layout(random_puzzle(self.difficulty.currentData(), previous=self.game.layout))
+        self.board.clear_animation()
+        self.board.clear_selection()
+        self._clear_hint()
+        self.refresh()
+        self.board.setFocus()
+
+    def move(self, indices: tuple[int, ...], dx: int, dy: int, count: int) -> None:
+        before = self.game.positions
+        if self.game.move_group(indices, dx, dy, count):
+            self.board.hide_targets()
+            self._clear_hint()
+            self.board.animate_group({i: before[i] for i in indices})
+            self.refresh()
+
+    def undo(self) -> None:
+        before = self.game.positions
+        if self.game.undo():
+            self._clear_hint()
+            self.board.clear_selection()
+            self.board.animate_group({i: position for i, position in enumerate(before)
+                                      if position != self.game.positions[i]})
+            self.refresh()
+        self.board.setFocus()
+
+    def hint(self) -> None:
+        if self.game.finished or self.board._motion.starts:
+            return
+        hint = next_move(self.game.positions)
+        self.board.solution_hint = hint
+        self.hint_text.setText(format_hint(self.owner.language, hint))
+        self.hint_text.show()
+        self.board.update()
+        self.board.setFocus()
+
+    def _clear_hint(self) -> None:
+        self.board.solution_hint = None
+        self.hint_text.hide()
+        self.board.update()
+
+    def refresh(self) -> None:
+        seconds = int(self.game.elapsed)
+        difficulty = difficulty_for_steps(self.game.layout.minimum_steps)
+        parts = [self.t('challenge_' + difficulty),
+                 self.t('puzzle_minimum', steps=self.game.layout.minimum_steps),
+                 self.t('random_progress', steps=self.game.steps, time=self.owner._challenge_time(seconds))]
+        if self.game.finished:
+            parts.append(self.t('random_completed'))
+        self.status.setText(' · '.join(parts))
+        self.undo_button.setEnabled(bool(self.game.history))
+        self.hint_button.setEnabled(not self.game.finished and not self.board._motion.starts)
+
+    def reject(self) -> None:
+        if self._confirm_leave():
+            super().reject()
 
 
 class CampaignDialog(QDialog):

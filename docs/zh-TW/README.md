@@ -1,18 +1,23 @@
 [简体中文](../../README.md) · [繁體中文](../../docs/zh-TW/README.md) · [English](../../docs/en/README.md)
 
-# 三國華容道（V0.12.0）
+# 三國華容道（V0.13.0 開發版）
 
 [![Windows CI](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml/badge.svg)](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml) [![MIT License](https://img.shields.io/badge/license-MIT-yellow.svg)](../../LICENSE)
 
 這是一款適用於 **Windows 10 / 11**、完全離線的單機華容道遊戲。保留經典「橫刀立馬」玩法，搭配彩色木質棋盤與三國人物插畫。懷舊的是遊戲體驗，而不是黑白螢幕。
 
-**版本：0.12.0**。新增個人成就、連環挑戰與統一介面主題。
+**開發版本為 V0.13.0**，新增每日挑戰與隨機棋局。
 
 設定中可調整赤壁背景壓暗程度、棋盤不透明度及動畫速度，介面語言保留於頂部選單。棋盤右側顯示目前選取人物；多選可查看完整名稱。右側解題輔助卡片顯示建議，使用獨立清除按鈕；玩法說明可展開或收合。
 
 ![由專案素材製作的靜態預覽，非 Windows 實際遊戲截圖](../../PREVIEW.png)
 
 > 圖片為專案素材製作的靜態預覽。遊戲介面和專案文件皆支援簡體中文、繁體中文、英文；同一套 EXE 可直接切換。
+
+## 每日挑戰與隨機棋局
+
+- 從「挑戰模式 → 每日挑戰」進入當日題目。依本機日期離線選題，同一日期對應同一棋局。可重複挑戰，獨立儲存當天最佳成績，優先比較步數，步數相同再比較用時。
+- 從頂部「棋局 → 隨機棋局」選擇入門、進階、高手或極限。每局皆經求解驗證並顯示最短單格步數，練習時可復原、查看提示或換一局。
 
 ## 個人成就與連環挑戰
 

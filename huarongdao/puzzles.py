@@ -17,6 +17,7 @@ class Puzzle:
 
 
 DEFAULT_PUZZLE = 'classic'
+DIFFICULTIES = ('beginner', 'standard', 'expert', 'extreme')
 PUZZLES = MappingProxyType({p.id: p for p in (
     Puzzle('classic', START, 116),
     Puzzle('first_arrival', (1,9,12,13,14,15,0,3,4,7), 47),

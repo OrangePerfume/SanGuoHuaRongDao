@@ -1,19 +1,20 @@
 """Deterministic offline challenge rules, independent of the classic profile."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 from enum import StrEnum
 import time
-from typing import Callable
+from typing import Callable, ClassVar
 
 from .core import BOARD_H, PIECES, shifted_group, won
+from .generated_puzzles import DAILY_RULE_VERSION, daily_puzzle, difficulty_for_steps
 from .model import GameModel
-from .puzzles import DEFAULT_PUZZLE, PUZZLES
+from .puzzles import DEFAULT_PUZZLE, DIFFICULTIES, PUZZLES, Puzzle
 
 # Legacy modes remain the V0.10 UI contract until the new UI is integrated.
 MODES = ('time', 'steps')
 AVAILABLE_MODES = (*MODES, 'dual', 'no_regret')
-DIFFICULTIES = ('beginner', 'standard', 'expert', 'extreme')
 RULE_VERSION = 1
 STEP_RATIOS = ((2, 1), (3, 2), (6, 5), (1, 1))
 CLASSIC_SECONDS = (900, 600, 300, 180)
@@ -55,18 +56,22 @@ class ChallengeSpec:
             raise ValueError('Invalid challenge')
 
     @property
+    def layout(self) -> Puzzle:
+        return PUZZLES[self.puzzle]
+
+    @property
     def step_limit(self) -> int | None:
         if self.mode not in ('steps', 'dual'):
             return None
         n, d = STEP_RATIOS[DIFFICULTIES.index(self.difficulty)]
-        return (PUZZLES[self.puzzle].minimum_steps * n + d - 1) // d
+        return (self.layout.minimum_steps * n + d - 1) // d
 
     @property
     def time_limit(self) -> int | None:
         if self.mode not in ('time', 'dual'):
             return None
         base = PUZZLES[DEFAULT_PUZZLE].minimum_steps * 15
-        scaled = CLASSIC_SECONDS[DIFFICULTIES.index(self.difficulty)] * PUZZLES[self.puzzle].minimum_steps
+        scaled = CLASSIC_SECONDS[DIFFICULTIES.index(self.difficulty)] * self.layout.minimum_steps
         return max(60, ((scaled + base - 1) // base) * 15)
 
     @property
@@ -76,21 +81,42 @@ class ChallengeSpec:
 
 
 @dataclass(frozen=True)
+class DailyChallengeSpec:
+    day: date
+    layout: Puzzle = field(init=False)
+    mode: ClassVar[str] = 'daily'
+    rule_version: ClassVar[int] = DAILY_RULE_VERSION
+    step_limit: ClassVar[None] = None
+    time_limit: ClassVar[None] = None
+
+    def __post_init__(self):
+        object.__setattr__(self, 'layout', daily_puzzle(self.day))
+
+    @property
+    def puzzle(self) -> str:
+        return self.layout.id
+
+    @property
+    def difficulty(self) -> str:
+        return difficulty_for_steps(self.layout.minimum_steps)
+
+
+@dataclass(frozen=True)
 class ChallengeResult:
-    spec: ChallengeSpec
+    spec: ChallengeSpec | DailyChallengeSpec
     status: ChallengeStatus
     steps: int
     milliseconds: int
     positions: tuple[int, ...]
 
 
-def stars_for(spec: ChallengeSpec, steps: int, milliseconds: int) -> int:
+def stars_for(spec: ChallengeSpec | DailyChallengeSpec, steps: int, milliseconds: int) -> int:
     """Derive a rating from a valid successful result, not an editable field.
 
     Time: 3 <= 50%, 2 <= 75% of the time cap. Move efficiency:
     3 at theoretical minimum, 2 within 120%. Dual requires both.
     """
-    minimum = PUZZLES[spec.puzzle].minimum_steps
+    minimum = spec.layout.minimum_steps
     if (type(steps) is not int or steps < minimum or type(milliseconds) is not int
             or milliseconds < 0 or (spec.step_limit is not None and steps > spec.step_limit)
             or (spec.time_limit is not None and milliseconds >= spec.time_limit * 1000)):
@@ -109,11 +135,12 @@ class ChallengeSession:
     Only accepted legal moves advance the private state. Terminal results are
     frozen once. Deadlines are sampled before committing each single-cell move.
     """
-    def __init__(self, spec: ChallengeSpec, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, spec: ChallengeSpec | DailyChallengeSpec,
+                 clock: Callable[[], float] = time.monotonic):
         self._spec = spec
         self._clock = clock
         self._game = GameModel(clock=clock)
-        self._game.select_puzzle(spec.puzzle)
+        self._game.select_layout(spec.layout)
         self._positions = self._game.positions
         self._steps = 0
         self._start = self._now()
@@ -128,7 +155,7 @@ class ChallengeSession:
         return self._last
 
     @property
-    def spec(self) -> ChallengeSpec:
+    def spec(self) -> ChallengeSpec | DailyChallengeSpec:
         return self._spec
 
     @property
@@ -174,13 +201,13 @@ class ChallengeSession:
 
     def _projection_matches(self) -> bool:
         g = self._game
-        return (g.puzzle_id == self.spec.puzzle and g.positions == self._positions
+        return (g.layout == self.spec.layout and g.positions == self._positions
                 and type(g.steps) is int and g.steps == self._steps and not g.paused
                 and not g.history and not g.history_costs and not g.undo_count and not g.hint_count)
 
     def _restore_projection(self) -> None:
         g = self._game
-        g.select_puzzle(self.spec.puzzle)
+        g.select_layout(self.spec.layout)
         g.positions, g.steps = self._positions, self._steps
 
     def _check(self, now: int) -> ChallengeStatus:
