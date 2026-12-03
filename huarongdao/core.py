@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import combinations
 
 BOARD_W, BOARD_H = 4, 5
 GOAL = 3 * BOARD_W + 1
@@ -246,6 +248,56 @@ for _w, _h in {(piece.w, piece.h) for piece in PIECES}:
             )
 
 
+def _single_cell_moves(state: tuple[int, ...]) -> Iterator[tuple[tuple[int, ...], int, int]]:
+    masks = [_MASKS[p.w, p.h, pos] for p, pos in zip(PIECES, state)]
+    occupied = 0
+    for piece_mask in masks:
+        occupied |= piece_mask
+    for index, (piece, pos) in enumerate(zip(PIECES, state)):
+        others = occupied ^ masks[index]
+        for target in _NEIGHBORS[piece.w, piece.h, pos]:
+            if not _MASKS[piece.w, piece.h, target] & others:
+                changed = list(state)
+                changed[index] = target
+                yield canonical(tuple(changed)), index, target
+
+
+def _solved_boards() -> Iterator[tuple[int, ...]]:
+    """Enumerate every legal arrangement with Cao Cao at the exit."""
+    goal_mask = _MASKS[2, 2, GOAL]
+    board_cells = range(BOARD_W * BOARD_H)
+    for horizontal in board_cells:
+        horizontal_mask = _MASKS.get((2, 1, horizontal), 0)
+        if not horizontal_mask or horizontal_mask & goal_mask:
+            continue
+        used = goal_mask | horizontal_mask
+        verticals = [(pos, _MASKS[1, 2, pos]) for pos in board_cells
+                     if (1, 2, pos) in _MASKS and not _MASKS[1, 2, pos] & used]
+        for group in combinations(verticals, 4):
+            (a, ma), (b, mb), (c, mc), (d, md) = group
+            if (ma | mb | mc | md).bit_count() != 8:
+                continue
+            occupied = used | ma | mb | mc | md
+            free = (pos for pos in board_cells if not occupied & (1 << pos))
+            for soldiers in combinations(free, 4):
+                yield (GOAL, horizontal, a, b, c, d, *soldiers)
+
+
+def solution_distances() -> dict[tuple[int, ...], int]:
+    """Compute exact distances for all solvable boards by searching from every goal."""
+    distances = dict.fromkeys(_solved_boards(), 0)
+    queue = deque(distances)
+    while queue:
+        state = queue.popleft()
+        distance = distances[state] + 1
+        # Every single-cell move is reversible, so the first visit is shortest.
+        for neighbor, _, _ in _single_cell_moves(state):
+            if neighbor not in distances:
+                distances[neighbor] = distance
+                queue.append(neighbor)
+    return distances
+
+
 def shortest_path(positions: tuple[int, ...]) -> list[SolverMove] | None:
     """广度优先搜索最少单格滑动路径。返回动作序列；不可达返回 None。"""
     if not valid(positions):
@@ -258,35 +310,23 @@ def shortest_path(positions: tuple[int, ...]) -> list[SolverMove] | None:
     parents: dict[tuple[int, ...], tuple[tuple[int, ...], SolverMove]] = {}
     while queue:
         state = queue.popleft()
-        current_masks = [_MASKS[p.w, p.h, pos]
-                         for p, pos in zip(PIECES, state)]
-        occupied = 0
-        for piece_mask in current_masks:
-            occupied |= piece_mask
-        for i, pos in enumerate(state):
+        for next_state, i, target in _single_cell_moves(state):
+            if next_state in visited:
+                continue
+            visited.add(next_state)
             piece = PIECES[i]
-            others = occupied ^ current_masks[i]
-            for target in _NEIGHBORS[piece.w, piece.h, pos]:
-                if _MASKS[piece.w, piece.h, target] & others:
-                    continue
-                changed = list(state)
-                changed[i] = target
-                next_state = canonical(tuple(changed))
-                if next_state in visited:
-                    continue
-                visited.add(next_state)
-                parents[next_state] = (
-                    state, SolverMove(piece.w, piece.h, pos, target))
-                if won(next_state):
-                    answer: list[SolverMove] = []
-                    cursor = next_state
-                    while cursor != start:
-                        prev, move = parents[cursor]
-                        answer.append(move)
-                        cursor = prev
-                    answer.reverse()
-                    return answer
-                queue.append(next_state)
+            parents[next_state] = (
+                state, SolverMove(piece.w, piece.h, state[i], target))
+            if won(next_state):
+                answer: list[SolverMove] = []
+                cursor = next_state
+                while cursor != start:
+                    prev, move = parents[cursor]
+                    answer.append(move)
+                    cursor = prev
+                answer.reverse()
+                return answer
+            queue.append(next_state)
     return None
 
 

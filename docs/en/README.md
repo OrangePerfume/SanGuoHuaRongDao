@@ -1,18 +1,23 @@
 [简体中文](../../README.md) · [繁體中文](../../docs/zh-TW/README.md) · [English](../../docs/en/README.md)
 
-# Three Kingdoms Klotski (V0.12.0)
+# Three Kingdoms Klotski (V0.13.0 development)
 
 [![Windows CI](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml/badge.svg)](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml) [![MIT License](https://img.shields.io/badge/license-MIT-yellow.svg)](../../LICENSE)
 
 A fully offline sliding-block puzzle for **Windows 10 / 11**, featuring the classic *Heng Dao Li Ma* layout, a richly colored wooden board, and Three Kingdoms character illustrations. It brings back the **gameplay**, not the monochrome display.
 
-**Version: 0.12.0.** Achievements, campaigns and a unified interface.
+**V0.13.0 development** adds daily challenges and random puzzles.
 
 Settings controls background dimming, board opacity and animation speed; the language menu remains in the header. The selection plaque is beside the board; multi-selection retains full names. The hint card displays recommendations and has a separate clear button. Gameplay instructions can be expanded or collapsed.
 
 ![Static preview assembled from project artwork, not a running Windows screenshot](../../PREVIEW.png)
 
 > This is a static preview assembled from project artwork. The game UI and documentation both support Simplified Chinese, Traditional Chinese, and English in one Windows EXE.
+
+## Daily challenges and random puzzles
+
+- Open **Challenge mode → Daily challenge** for the puzzle tied to your local calendar date. The same date selects the same puzzle offline. Retry as often as you like. Your daily best is saved separately and ranked by moves, then time.
+- Open **Puzzles → Random puzzle** and choose Beginner, Standard, Expert, or Extreme. The solver verifies each layout and displays its minimum number of single-cell moves. You can undo, request a hint, or draw a new puzzle.
 
 ## Achievements and campaigns
 

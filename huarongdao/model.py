@@ -6,7 +6,7 @@ import time
 from typing import Callable
 
 from .core import START, shifted, shifted_group, valid, won
-from .puzzles import DEFAULT_PUZZLE, PUZZLES
+from .puzzles import DEFAULT_PUZZLE, PUZZLES, Puzzle
 
 
 @dataclass
@@ -19,7 +19,7 @@ class GameModel:
     paused: bool = False
     _elapsed: float = 0.0
     _running_since: float | None = None
-    puzzle_id: str = field(default=DEFAULT_PUZZLE, init=False)
+    _layout: Puzzle = field(default=PUZZLES[DEFAULT_PUZZLE], init=False)
 
     undo_count: int = field(default=0, init=False)
     hint_count: int = field(default=0, init=False)
@@ -39,14 +39,32 @@ class GameModel:
             return self._elapsed
         return self._elapsed + max(0.0, self.clock() - self._running_since)
 
+    @property
+    def layout(self) -> Puzzle:
+        return self._layout
+
+    @property
+    def puzzle_id(self) -> str:
+        return self.layout.id
+
     def select_puzzle(self, puzzle_id: str) -> None:
         if puzzle_id not in PUZZLES:
             raise ValueError("Unknown puzzle")
-        self.puzzle_id = puzzle_id
+        self.select_layout(PUZZLES[puzzle_id])
+
+    def select_layout(self, layout: Puzzle) -> None:
+        """Start a validated opening, including a generated one."""
+        if (not isinstance(layout, Puzzle) or not isinstance(layout.id, str) or not layout.id
+                or type(layout.minimum_steps) is not int or layout.minimum_steps < 1
+                or not isinstance(layout.positions, tuple)
+                or any(type(pos) is not int for pos in layout.positions)
+                or not valid(layout.positions) or won(layout.positions)):
+            raise ValueError("Invalid puzzle layout")
+        self._layout = layout
         self.reset()
 
     def reset(self) -> None:
-        self.positions = PUZZLES[self.puzzle_id].positions
+        self.positions = self.layout.positions
         self.history.clear()
         self.history_costs.clear()
         self.steps = 0
