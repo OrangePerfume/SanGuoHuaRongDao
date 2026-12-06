@@ -1,12 +1,16 @@
 """Presentation integration helpers run even without Qt."""
+from datetime import date
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from huarongdao.challenge import ChallengeSpec, ChallengeSession
+from huarongdao.challenge import ChallengeSpec, ChallengeSession, DailyChallengeSpec
 from huarongdao.challenge_records import ChallengeRecords
-from huarongdao.challenge_ui import PreparationClock, archive_invalid_record, read_challenge_overview
+from huarongdao.challenge_ui import (
+    PreparationClock, archive_invalid_record, daily_streaks, read_challenge_overview, read_daily_overview,
+)
 from huarongdao.core import shortest_path, index_for_solver_move
 
 
@@ -42,6 +46,42 @@ class ChallengePresentationTests(unittest.TestCase):
             self.assertEqual(records[spec]['steps'], 47)
             self.assertIsNone(records[invalid])
             self.assertEqual(records[ChallengeSpec('classic', 'time', 'extreme')], {})
+
+    def test_daily_overview_reads_existing_scores_in_order_and_preserves_invalid_files(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            recent = DailyChallengeSpec(date(2026, 12, 2))
+            older = DailyChallengeSpec(date(2024, 2, 29))
+            invalid = DailyChallengeSpec(date(2025, 6, 1))
+            for spec in (older, recent):
+                store = ChallengeRecords(root, spec)
+                # Write the record shape already used by V0.13.0.
+                store.path.write_text(json.dumps(dict(
+                    schema=2, rule_version=1, mode='daily', puzzle=spec.puzzle,
+                    date=spec.day.isoformat(), difficulty=spec.difficulty,
+                    steps=spec.layout.minimum_steps, milliseconds=1234,
+                )), encoding='utf-8')
+            bad = ChallengeRecords(root, invalid).path
+            bad.write_bytes(b'corrupt')
+            (root / 'challenge-daily-r1-2025-02-30.json').write_bytes(b'ignored')
+            (root / 'challenge-daily-r1-20250502.json').write_bytes(b'ignored')
+            ChallengeRecords(root, ChallengeSpec('classic', 'steps', 'beginner')).path.write_bytes(b'ignored')
+            records = read_daily_overview(root)
+            self.assertEqual([spec for spec, _ in records], [recent, invalid, older])
+            self.assertEqual(records[0][1], {'steps': recent.layout.minimum_steps, 'milliseconds': 1234})
+            self.assertIsNone(records[1][1])
+            self.assertEqual(records[2][1]['steps'], older.layout.minimum_steps)
+            self.assertEqual(bad.read_bytes(), b'corrupt')
+            self.assertEqual(read_daily_overview(root / 'missing'), [])
+
+    def test_daily_streaks_use_distinct_dates_and_keep_yesterdays_streak(self):
+        today = date(2026, 1, 2)
+        days = [date(2025, 12, 30), date(2025, 12, 31), date(2026, 1, 1),
+                date(2026, 1, 1), date(2026, 1, 3)]
+        self.assertEqual(daily_streaks(iter(days), today), (3, 3))
+        self.assertEqual(daily_streaks([*days, today], today), (4, 4))
+        self.assertEqual(daily_streaks(days[:-1], date(2026, 1, 3)), (0, 3))
+        self.assertEqual(daily_streaks([], today), (0, 0))
 
     def test_archive_preserves_original_bytes_and_never_overwrites(self):
         with TemporaryDirectory() as td:
