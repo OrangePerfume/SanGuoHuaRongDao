@@ -21,6 +21,10 @@ QDialog QSlider::handle:horizontal { background:#79532E; border:1px solid #C99B5
 QDialog QProgressBar { background:#E8D0A5; color:#62402B; border:1px solid #B99058;
     border-radius:6px; text-align:center; min-height:16px; }
 QDialog QProgressBar::chunk { background:#A77A42; border-radius:5px; }
+QDialog QTabWidget::pane { background:#F4E3C4; border:1px solid #C59B6C; }
+QDialog QTabBar::tab { background:#E9D4AF; color:#62402B; border:1px solid #C59B6C;
+    border-top-left-radius:6px; border-top-right-radius:6px; padding:7px 14px; }
+QDialog QTabBar::tab:selected { background:#79532E; color:#F8E8C4; }
 QDialog QTableWidget { background:#FAEED8; alternate-background-color:#F1DFC0;
     color:#62402B; gridline-color:#DDC69E; border:1px solid #C59B6C;
     selection-background-color:#79532E; selection-color:#F8E8C4; }

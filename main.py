@@ -12,7 +12,7 @@ def smoke_test() -> int:
     from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import QApplication
     from shiboken6 import delete
-    from huarongdao.gui import ASSETS, PORTRAITS, MainWindow, RandomPuzzleDialog, font
+    from huarongdao.gui import ASSETS, PORTRAITS, MainWindow, PracticePuzzleDialog, font
     from huarongdao.hint import format_hint
     from huarongdao.puzzles import PUZZLES
 
@@ -114,7 +114,7 @@ def smoke_test() -> int:
                 window._leave_challenge()
             if window.game is not classic or window.game.steps:
                 raise RuntimeError('Classic progress isolation failed')
-            practice = RandomPuzzleDialog(window)
+            practice = PracticePuzzleDialog(window)
             try:
                 practice.hint()
                 hint = practice.board.solution_hint

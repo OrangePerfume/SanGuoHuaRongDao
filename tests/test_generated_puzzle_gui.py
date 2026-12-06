@@ -18,8 +18,10 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_daily_entry_keeps_its_date_and_records_only_daily_scores(self):
-        from PySide6.QtWidgets import QLabel, QPushButton
-        from huarongdao.gui import MainWindow
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QLabel, QPushButton, QTabWidget, QTableWidget
+        from huarongdao.gui import MainWindow, PracticePuzzleDialog
 
         leap_day = date(2024, 2, 29)
         next_day = leap_day + timedelta(days=1)
@@ -40,7 +42,7 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                 with (patch('huarongdao.gui.date') as calendar,
                       patch.object(window, '_exec_preferences_dialog', side_effect=click_daily),
                       patch.object(window, '_confirm_discard', return_value=True)):
-                    calendar.today.side_effect = [leap_day, next_day]
+                    calendar.today.return_value = leap_day
                     window.challenge_button.click()
                     spec = window.challenge.spec
                     self.assertEqual(spec.day, leap_day)
@@ -73,6 +75,61 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                     self.assertEqual(window.game.positions, positions)
                     self.assertEqual(window.profile.stats['classic']['wins'], 0)
 
+                    def open_daily_scores(dialog):
+                        tabs = dialog.findChild(QTabWidget)
+                        self.assertEqual(tabs.currentWidget().findChild(QTableWidget).rowCount(), 78)
+                        self.assertIsNone(tabs.widget(1).findChild(QTableWidget))
+                        tabs.setCurrentIndex(1)
+                        self.assertEqual(tabs.tabText(1), tr(window.language, 'daily_history'))
+                        self.assertIn(tr(window.language, 'daily_history_streaks', current=1, longest=1),
+                                      [label.text() for label in tabs.currentWidget().findChildren(QLabel)])
+                        table = tabs.currentWidget().findChild(QTableWidget)
+                        self.assertEqual(table.rowCount(), 1)
+                        self.assertEqual(table.item(0, 0).text(), leap_day.isoformat())
+                        self.assertEqual(table.item(0, 1).text(), str(spec.layout.minimum_steps))
+                        self.assertIn('★★★', table.item(0, 3).text())
+                        practice_button = next(button for button in dialog.findChildren(QPushButton)
+                                               if button.text() == tr(window.language, 'daily_practice_open'))
+                        self.assertFalse(practice_button.isEnabled())
+                        table.selectRow(0)
+                        self.assertTrue(practice_button.isEnabled())
+                        daily_path = ChallengeRecords(Path(directory), spec).path
+                        daily_bytes = daily_path.read_bytes()
+
+                        def complete_practice(practice):
+                            self.assertIsInstance(practice, PracticePuzzleDialog)
+                            self.assertIs(practice.parent(), dialog)
+                            self.assertEqual(practice.game.layout, spec.layout)
+                            self.assertIs(window.game, classic)
+                            practice.show()
+                            self.app.processEvents()
+                            practice.hint_button.click()
+                            hint = practice.board.solution_hint
+                            self.assertIsNotNone(hint)
+                            practice.move((hint.piece,), hint.dx, hint.dy, 1)
+                            self.assertEqual(practice.game.steps, 1)
+                            QTest.keyClick(practice.board, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+                            self.assertEqual(practice.game.steps, 0)
+                            for move in shortest_path(practice.game.positions):
+                                index = index_for_solver_move(practice.game.positions, move)
+                                practice.move((index,), move.target % BOARD_W - move.source % BOARD_W,
+                                              move.target // BOARD_W - move.source // BOARD_W, 1)
+                            self.assertTrue(practice.game.finished)
+                            practice.reject()
+                            return practice.result()
+
+                        with patch.object(window, '_exec_preferences_dialog', side_effect=complete_practice) as opened:
+                            practice_button.click()
+                        opened.assert_called_once()
+                        self.assertEqual(daily_path.read_bytes(), daily_bytes)
+                        self.assertEqual(window.game.positions, positions)
+                        self.assertEqual(window.profile.stats['classic']['wins'], 0)
+                        return dialog.result()
+
+                    with patch.object(window, '_exec_preferences_dialog', side_effect=open_daily_scores):
+                        window.challenge_overview.click()
+
+                    calendar.today.return_value = next_day
                     window.challenge_button.click()
                     self.assertEqual(window.challenge.spec.day, next_day)
                     self.assertNotEqual(window.game.positions, spec.layout.positions)
@@ -83,6 +140,8 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                 window.close()
 
     def test_random_menu_reroll_hint_and_undo_leave_the_classic_game_intact(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
         from huarongdao.gui import MainWindow
 
         with TemporaryDirectory() as directory:
@@ -110,10 +169,23 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                     dialog.board.move_requested.emit(hint.piece, hint.dx, hint.dy, 1)
                     self.assertEqual(dialog.game.steps, 1)
                     self.assertIsNone(dialog.board.solution_hint)
-                    dialog.undo_button.click()
+                    QTest.keyClick(dialog.board, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
                     self.assertEqual(dialog.game.steps, 0)
                     old = dialog.game.layout
                     dialog.difficulty.setCurrentIndex(dialog.difficulty.findData('beginner'))
+                    dialog.board.move_requested.emit(hint.piece, hint.dx, hint.dy, 1)
+                    moved_positions = dialog.game.positions
+                    with patch.object(window, '_confirm_discard', side_effect=[False, True]):
+                        QTest.keyClick(dialog.board, Qt.Key.Key_R)
+                        self.assertEqual(dialog.game.positions, moved_positions)
+                        self.assertEqual(dialog.game.steps, 1)
+                        QTest.keyClick(dialog.board, Qt.Key.Key_R)
+                    self.assertEqual(dialog.game.layout, old)
+                    self.assertEqual(dialog.game.positions, old.positions)
+                    self.assertEqual((dialog.game.steps, dialog.game.elapsed), (0, 0))
+                    self.assertFalse(dialog.game.history)
+                    self.assertFalse(dialog.board._motion.starts)
+                    self.assertFalse(dialog.restart_button.isEnabled())
                     dialog.new_puzzle()
                     self.assertNotEqual(dialog.game.layout, old)
                     self.assertLessEqual(dialog.game.layout.minimum_steps, 35)
@@ -129,5 +201,31 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                 self.assertEqual(window.game.elapsed, 0)
                 self.assertEqual(window.game.steps, 1)
                 self.assertEqual(save.read_bytes(), saved_bytes)
+            finally:
+                window.close()
+
+    def test_closed_challenge_overview_releases_widgets(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from PySide6.QtWidgets import QDialog, QTabWidget
+        from shiboken6 import isValid
+        from huarongdao.gui import MainWindow
+
+        with TemporaryDirectory() as directory:
+            window = MainWindow()
+            dialogs = []
+            try:
+                window.enable_progress(Path(directory))
+
+                def close_overview(dialog):
+                    dialog.findChild(QTabWidget).setCurrentIndex(1)
+                    dialogs.append(dialog)
+                    return QDialog.DialogCode.Accepted
+
+                with patch.object(window, '_exec_preferences_dialog', side_effect=close_overview):
+                    for _ in range(5):
+                        window.challenge_overview.click()
+                        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                self.assertEqual(len(dialogs), 5)
+                self.assertTrue(all(not isValid(dialog) for dialog in dialogs))
             finally:
                 window.close()

@@ -1,13 +1,16 @@
 """Presentation-layer helpers; never modify the challenge rule engine or schema."""
 from __future__ import annotations
 
+from collections.abc import Iterable
+from datetime import date
 import os
 import tempfile
 import time
 from pathlib import Path
 
-from .challenge import challenge_specs
+from .challenge import DailyChallengeSpec, challenge_specs
 from .challenge_records import ChallengeRecords, InvalidChallengeRecord
+from .generated_puzzles import DAILY_RULE_VERSION
 
 
 class PreparationClock:
@@ -50,3 +53,43 @@ def read_challenge_overview(directory):
             best = None
         result.append((spec, best))
     return result
+
+
+def read_daily_overview(directory: Path) -> list[tuple[DailyChallengeSpec, dict[str, int] | None]]:
+    """Read saved daily bests newest first and retain unreadable dates in the list."""
+    try:
+        paths = list(directory.iterdir())
+    except FileNotFoundError:
+        return []
+    prefix = f'challenge-daily-r{DAILY_RULE_VERSION}-'
+    records = []
+    for path in paths:
+        name = path.name
+        if not name.startswith(prefix) or not name.endswith('.json'):
+            continue
+        day_text = name[len(prefix):-len('.json')]
+        try:
+            day = date.fromisoformat(day_text)
+        except ValueError:
+            continue
+        if day_text != day.isoformat():
+            continue
+        spec = DailyChallengeSpec(day)
+        try:
+            best = ChallengeRecords(directory, spec).load()
+        except (OSError, InvalidChallengeRecord):
+            best = None
+        if best or best is None:
+            records.append((spec, best))
+    return sorted(records, key=lambda record: record[0].day, reverse=True)
+
+
+def daily_streaks(completed_days: Iterable[date], today: date) -> tuple[int, int]:
+    """Return the current and longest runs of consecutive completed dates."""
+    last = run = longest = 0
+    for day in sorted({day.toordinal() for day in completed_days if day <= today}):
+        run = run + 1 if day == last + 1 else 1
+        longest = max(longest, run)
+        last = day
+    current = run if today.toordinal() - last <= 1 else 0
+    return current, longest

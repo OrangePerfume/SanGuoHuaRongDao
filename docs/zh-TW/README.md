@@ -1,12 +1,12 @@
 [简体中文](../../README.md) · [繁體中文](../../docs/zh-TW/README.md) · [English](../../docs/en/README.md)
 
-# 三國華容道（V0.13.0 開發版）
+# 三國華容道（V0.14.0）
 
 [![Windows CI](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml/badge.svg)](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml) [![MIT License](https://img.shields.io/badge/license-MIT-yellow.svg)](../../LICENSE)
 
 這是一款適用於 **Windows 10 / 11**、完全離線的單機華容道遊戲。保留經典「橫刀立馬」玩法，搭配彩色木質棋盤與三國人物插畫。懷舊的是遊戲體驗，而不是黑白螢幕。
 
-**開發版本為 V0.13.0**，新增每日挑戰與隨機棋局。
+**V0.14.0** 新增每日成績記錄與隨機棋局重玩。
 
 設定中可調整赤壁背景壓暗程度、棋盤不透明度及動畫速度，介面語言保留於頂部選單。棋盤右側顯示目前選取人物；多選可查看完整名稱。右側解題輔助卡片顯示建議，使用獨立清除按鈕；玩法說明可展開或收合。
 
@@ -15,6 +15,11 @@
 > 圖片為專案素材製作的靜態預覽。遊戲介面和專案文件皆支援簡體中文、繁體中文、英文；同一套 EXE 可直接切換。
 
 ## 每日挑戰與隨機棋局
+
+- 每日成績顯示目前及最長連續通關天數。當天尚未完成時，目前連續天數算到昨天。可選取一筆有效歷史成績練習對應原題，支援提示、復原和重玩，練習不會改寫正式成績。
+- 在「挑戰成績 → 每日成績」依日期查看歷來最佳步數、用時與星級。可直接查看 V0.13.0 已儲存的每日成績。
+- 隨機練習時可使用「重玩本局」，從目前棋局的起點重新計步、計時。
+- 練習棋盤可用 Ctrl+Z 復原及 R 重玩目前棋局。
 
 - 從「挑戰模式 → 每日挑戰」進入當日題目。依本機日期離線選題，同一日期對應同一棋局。可重複挑戰，獨立儲存當天最佳成績，優先比較步數，步數相同再比較用時。
 - 從頂部「棋局 → 隨機棋局」選擇入門、進階、高手或極限。每局皆經求解驗證並顯示最短單格步數，練習時可復原、查看提示或換一局。
@@ -98,7 +103,7 @@
 
 ## 下載與執行
 
-請至 [GitHub Releases](https://github.com/OrangePerfume/SanGuoHuaRongDao/releases) 下載與版本對應的 `SanGuoHuaRongDao-v0.12.0-win-x64.zip`，完整解壓縮並執行：
+請至 [GitHub Releases](https://github.com/OrangePerfume/SanGuoHuaRongDao/releases) 下載對應版本的 Windows x64 ZIP，完整解壓縮並執行：
 
 `SanGuoHuaRongDao.exe`
 

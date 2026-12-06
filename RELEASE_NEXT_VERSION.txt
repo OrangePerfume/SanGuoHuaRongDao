@@ -1,1 +1,1 @@
-V0.13.0 · 每日挑战与随机棋局 / 每日挑戰與隨機棋局 / Daily challenges and random puzzles
+V0.14.0 · 每日成绩与棋局重玩 / 每日成績與棋局重玩 / Daily records and puzzle replay

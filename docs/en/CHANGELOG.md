@@ -2,6 +2,13 @@
 
 # Changelog
 
+## V0.14.0 — 2026-12-06
+
+- Show current and longest streaks in Daily records and open the original puzzle for practice from a valid historical score.
+- Add a **Daily records** tab to **Challenge records** with the best move count, time, and rating for each saved date. It reads records created by V0.13.0.
+- Add **Replay puzzle** to random practice. It resets the move counter and timer for the current layout.
+- Add Ctrl+Z and R shortcuts to random and historical puzzle practice, and release challenge record windows after closing them.
+
 ## V0.13.0 — 2026-12-03
 
 - Add an offline daily challenge with a shared puzzle for each calendar date, retries, star ratings, and a separate daily best.

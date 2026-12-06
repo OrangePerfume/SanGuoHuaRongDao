@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QMenu, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
     QDialog, QDialogButtonBox, QFormLayout, QSlider, QGridLayout, QProgressBar,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-    QStyle, QStyleOptionButton, QStylePainter,
+    QStyle, QStyleOptionButton, QStylePainter, QTabWidget,
 )
 
 from . import __version__
@@ -33,7 +33,9 @@ from .challenge import (
     difficulties_for, stars_for,
 )
 from .challenge_records import ChallengeRecords, InvalidChallengeRecord
-from .challenge_ui import PreparationClock, archive_invalid_record, read_challenge_overview
+from .challenge_ui import (
+    PreparationClock, archive_invalid_record, daily_streaks, read_challenge_overview, read_daily_overview,
+)
 from .generated_puzzles import difficulty_for_steps, random_puzzle
 from .hint import NextMove, next_move, format_hint
 from .motion import ANIMATION_DURATIONS_MS, MotionTrack
@@ -1057,7 +1059,7 @@ class MainWindow(QMainWindow):
             self.puzzle_actions[puzzle_id] = action
         self.puzzle_menu.addSeparator()
         self.random_puzzle_action = self.puzzle_menu.addAction('')
-        self.random_puzzle_action.triggered.connect(self._open_random_puzzle)
+        self.random_puzzle_action.triggered.connect(lambda: self._open_practice())
         self.puzzle_button.setMenu(self.puzzle_menu)
         self.puzzle_menu.aboutToShow.connect(self._refresh_puzzle_labels)
         titlebar.addWidget(self.puzzle_button)
@@ -2006,22 +2008,51 @@ class MainWindow(QMainWindow):
         dialog.setFont(font(10))
         dialog.setStyleSheet(DIALOG_STYLE)
         layout = QVBoxLayout(dialog)
+        tabs = QTabWidget(dialog)
+        standard_page = QWidget(tabs)
+        daily_page = QWidget(tabs)
+        tabs.addTab(standard_page, t('regular_challenges'))
+        tabs.addTab(daily_page, t('daily_history'))
+        layout.addWidget(tabs)
+        standard_layout = QVBoxLayout(standard_page)
         completed = sum(bool(best) for _, best in records)
         label = QLabel(t('challenge_completed', done=completed, total=len(records)))
         label.setFont(font(14, True))
-        layout.addWidget(label)
-        bar = QProgressBar(dialog)
+        standard_layout.addWidget(label)
+        bar = QProgressBar(standard_page)
         bar.setRange(0, len(records))
         bar.setValue(completed)
-        layout.addWidget(bar)
-        table = QTableWidget(len(records), 4, dialog)
-        table.setHorizontalHeaderLabels([t('puzzle_button'), t('challenge_mode'), t('challenge_difficulty'), t('challenge_overview')])
+        standard_layout.addWidget(bar)
+        headers = [t('puzzle_button'), t('challenge_mode'), t('challenge_difficulty'), t('challenge_overview')]
+        rows = [
+            [t('puzzle_' + spec.puzzle), t('challenge_' + spec.mode),
+             t('challenge_unrestricted' if spec.mode == 'no_regret' else 'challenge_' + spec.difficulty),
+             self._challenge_best_text(best, spec) if best else t('challenge_read_error' if best is None else 'challenge_no_best')]
+            for spec, best in records
+        ]
+        standard_layout.addWidget(self._challenge_records_table(standard_page, headers, rows))
+
+        def open_daily(index):
+            if tabs.widget(index) is daily_page and daily_page.layout() is None:
+                self._populate_daily_overview(daily_page)
+
+        tabs.currentChanged.connect(open_daily)
+        done = QPushButton(t('dialog_ok'), dialog)
+        done.clicked.connect(dialog.accept)
+        layout.addWidget(done)
+        try:
+            self._exec_preferences_dialog(dialog)
+        finally:
+            dialog.deleteLater()
+
+    @staticmethod
+    def _challenge_records_table(parent, headers, rows):
+        table = QTableWidget(len(rows), len(headers), parent)
+        table.setHorizontalHeaderLabels(headers)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.verticalHeader().hide()
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for row, (spec, best) in enumerate(records):
-            values = [t('puzzle_' + spec.puzzle), t('challenge_' + spec.mode), t('challenge_unrestricted' if spec.mode == 'no_regret' else 'challenge_' + spec.difficulty),
-                      self._challenge_best_text(best, spec) if best else t('challenge_read_error' if best is None else 'challenge_no_best')]
+        for row, values in enumerate(rows):
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setToolTip(value)
@@ -2031,11 +2062,56 @@ class MainWindow(QMainWindow):
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         table.verticalHeader().setDefaultSectionSize(42)
-        layout.addWidget(table)
-        done = QPushButton(t('dialog_ok'), dialog)
-        done.clicked.connect(dialog.accept)
-        layout.addWidget(done)
-        self._exec_preferences_dialog(dialog)
+        return table
+
+    def _populate_daily_overview(self, page: QWidget) -> None:
+        t = lambda key, **kw: tr(self.language, key, **kw)
+        layout = QVBoxLayout(page)
+        try:
+            records = read_daily_overview(self.record_directory)
+        except OSError:
+            message = QLabel(t('challenge_read_error'), page)
+        else:
+            if records:
+                current, longest = daily_streaks((spec.day for spec, best in records if best), date.today())
+                streaks = QLabel(t('daily_history_streaks', current=current, longest=longest), page)
+                wrap_to_available_width(streaks)
+                streaks.setToolTip(t('daily_history_streak_rule'))
+                layout.addWidget(streaks)
+                rows = []
+                for spec, best in records:
+                    if best is None:
+                        rows.append([spec.day.isoformat(), '—', '—', t('daily_history_unreadable')])
+                        continue
+                    seconds, fraction = divmod(best['milliseconds'], 1000)
+                    rows.append([spec.day.isoformat(), str(best['steps']),
+                                 f'{self._challenge_time(seconds)}.{fraction:03}',
+                                 self._challenge_rating(spec, best['steps'], best['milliseconds'])])
+                headers = [t('daily_history_date'), t('moves'), t('time'), t('daily_history_rating')]
+                table = self._challenge_records_table(page, headers, rows)
+                table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+                layout.addWidget(table)
+                practice = QPushButton(t('daily_practice_open'), page)
+                practice.setEnabled(False)
+                practice.setToolTip(t('daily_practice_tooltip'))
+
+                def update_practice() -> None:
+                    row = table.currentRow()
+                    practice.setEnabled(row >= 0 and bool(table.selectedItems()) and records[row][1] is not None)
+
+                def open_practice() -> None:
+                    row = table.currentRow()
+                    if row >= 0 and practice.isEnabled():
+                        self._open_practice(daily=records[row][0], dialog_parent=page.window())
+
+                table.itemSelectionChanged.connect(update_practice)
+                practice.clicked.connect(open_practice)
+                layout.addWidget(practice)
+                return
+            message = QLabel(t('daily_history_empty'), page)
+        wrap_to_available_width(message)
+        layout.addWidget(message)
+        layout.addStretch()
 
     def _clear_hint(self) -> None:
         self._hint_snapshot = None
@@ -2438,7 +2514,8 @@ class MainWindow(QMainWindow):
         self._exec_preferences_dialog(campaign)
         self._update_stats()
 
-    def _open_random_puzzle(self) -> None:
+    def _open_practice(self, *, daily: DailyChallengeSpec | None = None,
+                       dialog_parent: QWidget | None = None) -> None:
         if self.challenge is not None or self._challenge_transition:
             return
         was_running = self.game.running
@@ -2446,7 +2523,7 @@ class MainWindow(QMainWindow):
             self.game.toggle_pause()
             self._update_stats()
         try:
-            dialog = RandomPuzzleDialog(self)
+            dialog = PracticePuzzleDialog(self, daily=daily, dialog_parent=dialog_parent)
             try:
                 self._exec_preferences_dialog(dialog)
             finally:
@@ -2609,12 +2686,13 @@ class MainWindow(QMainWindow):
     def _exec_preferences_dialog(self, dialog: QDialog) -> int:
         if not dialog.styleSheet():
             dialog.setStyleSheet(DIALOG_STYLE)
+        was_confirming = self._restart_confirming
         self._restart_confirming = True
         self._win_timer.stop()
         try:
             return dialog.exec()
         finally:
-            self._restart_confirming = False
+            self._restart_confirming = was_confirming
             self._queue_win_dialog()
 
     def _make_move(self,index:int,dx:int,dy:int,count:int) -> None:
@@ -2732,8 +2810,8 @@ class MainWindow(QMainWindow):
             action.setChecked(puzzle_id == puzzle.id)
         self.board.update()
 
-    def _confirm_discard(self, title: str, message: str) -> bool:
-        dialog = QMessageBox(self)
+    def _confirm_discard(self, title: str, message: str, *, parent: QWidget | None = None) -> bool:
+        dialog = QMessageBox(self if parent is None else parent)
         dialog.setStyleSheet(DIALOG_STYLE)
         dialog.setWindowTitle(title)
         dialog.setIcon(QMessageBox.Icon.Question)
@@ -2742,12 +2820,13 @@ class MainWindow(QMainWindow):
         dialog.setDefaultButton(QMessageBox.StandardButton.No)
         dialog.button(QMessageBox.StandardButton.Yes).setText(tr(self.language, 'confirm_yes'))
         dialog.button(QMessageBox.StandardButton.No).setText(tr(self.language, 'confirm_no'))
+        was_confirming = self._restart_confirming
         self._restart_confirming = True
         self._win_timer.stop()
         try:
             accepted = dialog.exec() == QMessageBox.StandardButton.Yes
         finally:
-            self._restart_confirming = False
+            self._restart_confirming = was_confirming
         if not accepted:
             self._queue_win_dialog()
         return accepted
@@ -2888,25 +2967,33 @@ def achievement_medal(index, tier, earned):
     return image
 
 
-class RandomPuzzleDialog(QDialog):
+class PracticePuzzleDialog(QDialog):
     """An independent practice board with the standard movement and hints."""
-    def __init__(self, parent: MainWindow):
-        super().__init__(parent)
-        self.owner = parent
+    def __init__(self, owner: MainWindow, *, daily: DailyChallengeSpec | None = None,
+                 dialog_parent: QWidget | None = None):
+        super().__init__(owner if dialog_parent is None else dialog_parent)
+        self.owner = owner
         self.game = GameModel()
-        self.setWindowTitle(self.t('random_puzzle'))
+        title_key = 'daily_practice' if daily is not None else 'random_puzzle'
+        self.setWindowTitle(self.t(title_key))
         self.resize(720, 760)
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
-        self.difficulty = QComboBox(self)
-        for level in DIFFICULTIES:
-            self.difficulty.addItem(self.t('challenge_' + level), level)
-        self.difficulty.setCurrentIndex(1)
-        controls.addWidget(QLabel(self.t('challenge_difficulty'), self))
-        controls.addWidget(self.difficulty)
-        next_button = dark_button(self.t('random_next'), '#79532E', self)
-        next_button.clicked.connect(self.new_puzzle)
-        controls.addWidget(next_button)
+        if daily is None:
+            self.difficulty = QComboBox(self)
+            for level in DIFFICULTIES:
+                self.difficulty.addItem(self.t('challenge_' + level), level)
+            self.difficulty.setCurrentIndex(1)
+            controls.addWidget(QLabel(self.t('challenge_difficulty'), self))
+            controls.addWidget(self.difficulty)
+            next_button = dark_button(self.t('random_next'), '#79532E', self)
+            next_button.clicked.connect(self.new_puzzle)
+            controls.addWidget(next_button)
+        else:
+            controls.addWidget(QLabel(self.t('daily_date', date=daily.day.isoformat()), self))
+        self.restart_button = dark_button(self.t('random_restart'), '#79532E', self)
+        self.restart_button.clicked.connect(self.restart_puzzle)
+        controls.addWidget(self.restart_button)
         controls.addStretch()
         layout.addLayout(controls)
 
@@ -2915,10 +3002,10 @@ class RandomPuzzleDialog(QDialog):
         wrap_to_available_width(self.status)
         layout.addWidget(self.status)
         self.board = BoardWidget(self.game, self)
-        self.board.title_key = 'random_puzzle'
-        self.board.set_language(parent.language)
-        self.board.set_animation_speed(parent.animation_speed)
-        self.board.set_board_opacity(parent.board_opacity)
+        self.board.title_key = title_key
+        self.board.set_language(owner.language)
+        self.board.set_animation_speed(owner.animation_speed)
+        self.board.set_board_opacity(owner.board_opacity)
         self.board.move_requested.connect(lambda index, dx, dy, count: self.move((index,), dx, dy, count))
         self.board.group_move_requested.connect(self.move)
         self.board.animation_settled.connect(self.refresh)
@@ -2933,15 +3020,24 @@ class RandomPuzzleDialog(QDialog):
         self.undo_button.clicked.connect(self.undo)
         self.hint_button = dark_button(self.t('solution_button'), '#79532E', self)
         self.hint_button.clicked.connect(self.hint)
-        exit_button = QPushButton(self.t('challenge_return'), self)
+        exit_button = QPushButton(self.t('daily_practice_back' if daily is not None else 'challenge_return'), self)
         exit_button.clicked.connect(self.reject)
         for button in (self.undo_button, self.hint_button, exit_button):
             actions.addWidget(button)
         layout.addLayout(actions)
+        for key, button in (('Ctrl+Z', self.undo_button), ('R', self.restart_button)):
+            sequence = QKeySequence(key)
+            button.setToolTip(sequence.toString(QKeySequence.SequenceFormat.NativeText))
+            QShortcut(sequence, self, activated=button.click,
+                      context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.timer = QTimer(self, interval=250)
         self.timer.timeout.connect(self.refresh)
         self.finished.connect(self.timer.stop)
-        self.new_puzzle()
+        if daily is None:
+            self.new_puzzle()
+        else:
+            self.game.select_layout(daily.layout)
+            self._reset_board_display()
         self.timer.start()
 
     def t(self, key: str, **kwargs: object) -> str:
@@ -2949,12 +3045,20 @@ class RandomPuzzleDialog(QDialog):
 
     def _confirm_leave(self) -> bool:
         return (not self.game.steps or self.game.finished
-                or self.owner._confirm_discard(self.t('random_puzzle'), self.t('random_leave_confirm')))
+                or self.owner._confirm_discard(self.windowTitle(), self.t('practice_leave_confirm'), parent=self))
 
     def new_puzzle(self) -> None:
         if not self._confirm_leave():
             return
         self.game.select_layout(random_puzzle(self.difficulty.currentData(), previous=self.game.layout))
+        self._reset_board_display()
+
+    def restart_puzzle(self) -> None:
+        if self.game.steps and self._confirm_leave():
+            self.game.reset()
+            self._reset_board_display()
+
+    def _reset_board_display(self) -> None:
         self.board.clear_animation()
         self.board.clear_selection()
         self._clear_hint()
@@ -3004,6 +3108,7 @@ class RandomPuzzleDialog(QDialog):
             parts.append(self.t('random_completed'))
         self.status.setText(' · '.join(parts))
         self.undo_button.setEnabled(bool(self.game.history))
+        self.restart_button.setEnabled(bool(self.game.steps))
         self.hint_button.setEnabled(not self.game.finished and not self.board._motion.starts)
 
     def reject(self) -> None:
