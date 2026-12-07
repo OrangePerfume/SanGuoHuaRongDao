@@ -7,7 +7,7 @@ from unittest.mock import patch
 from huarongdao.challenge import ChallengeSession, ChallengeStatus, DailyChallengeSpec, stars_for
 from huarongdao.challenge_records import ChallengeRecords, InvalidChallengeRecord
 from huarongdao.core import BOARD_W, canonical, index_for_solver_move, shortest_path, valid, won
-from huarongdao.generated_puzzles import daily_puzzle, random_puzzle
+from huarongdao.generated_puzzles import daily_puzzle, practice_code, puzzle_from_practice_code, random_puzzle
 from huarongdao.model import GameModel
 from huarongdao.puzzles import DIFFICULTIES, PUZZLES
 
@@ -49,6 +49,24 @@ class GeneratedPuzzleTests(unittest.TestCase):
         self.assertEqual((game.layout, game.positions, game.steps), (puzzle, puzzle.positions, 0))
         game.select_puzzle('classic')
         self.assertEqual(game.layout, PUZZLES['classic'])
+
+    def test_practice_codes_preserve_the_exact_layout_and_distance(self):
+        for difficulty in DIFFICULTIES:
+            with self.subTest(difficulty=difficulty):
+                puzzle = random_puzzle(difficulty)
+                code = practice_code(puzzle)
+                self.assertEqual(puzzle_from_practice_code(f'  {code.lower()}\n'), puzzle)
+        puzzle = daily_puzzle(date(2024, 2, 29))
+        self.assertEqual(practice_code(puzzle), 'HRD1-040003060B0C020D1112-1515')
+
+    def test_practice_codes_reject_typos_versions_and_non_practice_layouts(self):
+        code = practice_code(random_puzzle('beginner'))
+        invalid = ('', code[:-1], code + '0', code.replace('HRD1-', 'HRD2-', 1),
+                   code[:-1] + ('F' if code[-1] != 'F' else '0'),
+                   practice_code(PUZZLES['classic']))
+        for candidate in invalid:
+            with self.subTest(candidate=candidate), self.assertRaises(ValueError):
+                puzzle_from_practice_code(candidate)
 
     def test_daily_scores_use_the_opening_date_and_preserve_corrupt_data(self):
         spec = DailyChallengeSpec(date(2024, 2, 29))

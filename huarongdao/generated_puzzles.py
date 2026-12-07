@@ -10,6 +10,7 @@ from .core import BOARD_W, PIECES, canonical, solution_distances
 from .puzzles import DIFFICULTIES, PUZZLES, Puzzle
 
 DAILY_RULE_VERSION = 1
+_PRACTICE_CODE_PREFIX = 'HRD1-'
 _MINIMUM_STEPS = (12, 36, 66, 96)
 _Layout = tuple[tuple[int, ...], int]
 
@@ -75,3 +76,32 @@ def random_puzzle(difficulty: str, *, previous: Puzzle | None = None) -> Puzzle:
         index = (index + 1 + randbelow(len(pool) - 1)) % len(pool)
         puzzle = _puzzle(pool[index])
     return puzzle
+
+
+def practice_code(puzzle: Puzzle) -> str:
+    """Encode the opening of a generated puzzle for offline sharing."""
+    opening = bytes(puzzle.positions)
+    check = sha256(opening).hexdigest()[:4]
+    return _PRACTICE_CODE_PREFIX + f'{opening.hex()}-{check}'.upper()
+
+
+def puzzle_from_practice_code(code: str) -> Puzzle:
+    """Reopen an exact layout from the verified random-practice catalogue."""
+    normalized = code.strip().upper()
+    prefix, separator, payload = normalized.partition('-')
+    encoded, checksum_separator, check = payload.partition('-')
+    if (prefix + separator != _PRACTICE_CODE_PREFIX or not checksum_separator
+            or len(encoded) != 2 * len(PIECES) or len(check) != 4):
+        raise ValueError('Invalid practice code format')
+    opening = bytes.fromhex(encoded)
+    if len(opening) != len(PIECES) or sha256(opening).hexdigest()[:4].upper() != check:
+        raise ValueError('Invalid practice code checksum')
+    positions = tuple(opening)
+    steps = solution_distances().get(positions)
+    if steps is None or steps < _MINIMUM_STEPS[0]:
+        raise ValueError('Invalid practice layout')
+    layout = (positions, steps)
+    pools, _ = _catalogue()
+    if layout not in pools[difficulty_for_steps(steps)]:
+        raise ValueError('Layout is outside the practice catalogue')
+    return _puzzle(layout)

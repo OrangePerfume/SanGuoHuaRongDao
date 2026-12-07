@@ -1,1 +1,1 @@
-V0.14.0 · 每日成绩与棋局重玩 / 每日成績與棋局重玩 / Daily records and puzzle replay
+V0.15.0 · 随机棋局码 / 隨機棋局碼 / Random puzzle codes

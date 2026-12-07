@@ -1,12 +1,12 @@
 [简体中文](README.md) · [繁體中文](docs/zh-TW/README.md) · [English](docs/en/README.md)
 
-# 三国华容道（V0.14.0）
+# 三国华容道（V0.15.0）
 
 [![Windows CI](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml/badge.svg)](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml) [![MIT License](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
 一款面向 **Windows 10 / 11** 的完全离线单机华容道游戏：保留经典「横刀立马」玩法，采用彩色木质棋盘与三国人物插画。怀旧的是玩法，而不是黑白屏幕。
 
-**V0.14.0** 新增每日成绩历史和随机棋局重玩。
+**V0.15.0**新增随机棋局码，可离线分享和重开原题。
 
 设置中可调整赤壁背景压暗程度、棋盘不透明度和动画速度，界面语言保留在顶部菜单。棋盘右侧显示当前选中人物；多选可查看完整名称。右侧解题辅助卡片显示建议，使用独立清除按钮；玩法说明可展开或收起。
 
@@ -18,6 +18,7 @@
 
 - 每日成绩显示当前及最长连续通关天数。当天尚未完成时，当前连续天数算到昨天。可选中一条有效历史成绩练习对应原题，提示、撤销和重玩均可用，练习不会改写正式成绩。
 - 在「挑战成绩 → 每日成绩」按日期查看历史最佳步数、用时和星级。可直接查看 V0.13.0 已保存的每日成绩。
+- 在随机练习中复制当前棋局码，或从「棋局 → 按码打开」直接进入对应开局。可使用「粘贴」按钮，输入有误时可在同一窗口更正。棋局码打开后从零计步、计时。
 - 随机练习中可使用「重玩本局」，从当前布局的起点重新计步、计时。
 - 练习棋盘沿用 Ctrl+Z 撤销和 R 重玩当前棋局。
 
