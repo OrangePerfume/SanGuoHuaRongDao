@@ -2,6 +2,12 @@
 
 # Changelog
 
+## V0.15.0 — 2026-12-07
+
+- Copy or paste an offline puzzle code in random practice to reopen the exact starting layout at its matching difficulty.
+- An invalid code or a cancelled switch preserves the current practice session. Opening a puzzle resets the move counter and timer.
+- Open a shared layout directly from **Puzzles → Open by code**. Paste a code and correct errors in the same dialog.
+
 ## V0.14.0 — 2026-12-06
 
 - Show current and longest streaks in Daily records and open the original puzzle for practice from a valid historical score.

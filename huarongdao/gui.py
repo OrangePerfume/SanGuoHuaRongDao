@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QMenu, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
     QDialog, QDialogButtonBox, QFormLayout, QSlider, QGridLayout, QProgressBar,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-    QStyle, QStyleOptionButton, QStylePainter, QTabWidget,
+    QStyle, QStyleOptionButton, QStylePainter, QTabWidget, QLineEdit,
 )
 
 from . import __version__
@@ -36,12 +36,12 @@ from .challenge_records import ChallengeRecords, InvalidChallengeRecord
 from .challenge_ui import (
     PreparationClock, archive_invalid_record, daily_streaks, read_challenge_overview, read_daily_overview,
 )
-from .generated_puzzles import difficulty_for_steps, random_puzzle
+from .generated_puzzles import difficulty_for_steps, practice_code, puzzle_from_practice_code, random_puzzle
 from .hint import NextMove, next_move, format_hint
 from .motion import ANIMATION_DURATIONS_MS, MotionTrack
 from .records import RecordStore
 from .progress import InvalidProgress, Profile, ProgressStore
-from .puzzles import PUZZLES
+from .puzzles import PUZZLES, Puzzle
 from .theme import board_layout, plaque_geometry, normalize_dimming, normalize_board_opacity
 from .i18n import LANGUAGES, HELP_IDS, DEFAULT_LANGUAGE, normalize_language, piece_name, selected_names, tr
 
@@ -1060,6 +1060,8 @@ class MainWindow(QMainWindow):
         self.puzzle_menu.addSeparator()
         self.random_puzzle_action = self.puzzle_menu.addAction('')
         self.random_puzzle_action.triggered.connect(lambda: self._open_practice())
+        self.practice_code_action = self.puzzle_menu.addAction('')
+        self.practice_code_action.triggered.connect(lambda: self._open_practice(by_code=True))
         self.puzzle_button.setMenu(self.puzzle_menu)
         self.puzzle_menu.aboutToShow.connect(self._refresh_puzzle_labels)
         titlebar.addWidget(self.puzzle_button)
@@ -2515,7 +2517,7 @@ class MainWindow(QMainWindow):
         self._update_stats()
 
     def _open_practice(self, *, daily: DailyChallengeSpec | None = None,
-                       dialog_parent: QWidget | None = None) -> None:
+                       dialog_parent: QWidget | None = None, by_code: bool = False) -> None:
         if self.challenge is not None or self._challenge_transition:
             return
         was_running = self.game.running
@@ -2523,7 +2525,10 @@ class MainWindow(QMainWindow):
             self.game.toggle_pause()
             self._update_stats()
         try:
-            dialog = PracticePuzzleDialog(self, daily=daily, dialog_parent=dialog_parent)
+            puzzle = self._prompt_practice_code(self) if by_code else None
+            if by_code and puzzle is None:
+                return
+            dialog = PracticePuzzleDialog(self, daily=daily, dialog_parent=dialog_parent, puzzle=puzzle)
             try:
                 self._exec_preferences_dialog(dialog)
             finally:
@@ -2533,6 +2538,15 @@ class MainWindow(QMainWindow):
                 self.game.toggle_pause()
                 self._update_stats()
             self.board.setFocus()
+
+    def _prompt_practice_code(self, parent: QWidget) -> Puzzle | None:
+        dialog = PracticeCodeDialog(parent, self.language)
+        try:
+            if self._exec_preferences_dialog(dialog) == QDialog.DialogCode.Accepted:
+                return dialog.puzzle
+            return None
+        finally:
+            dialog.deleteLater()
 
     def _open_achievements(self) -> None:
         if self.challenge is not None:
@@ -2798,6 +2812,7 @@ class MainWindow(QMainWindow):
         t = lambda key, **kwargs: tr(self.language, key, **kwargs)
         name = t(self.board.title_key or 'puzzle_' + puzzle.id)
         self.random_puzzle_action.setText(t('random_puzzle'))
+        self.practice_code_action.setText(t('practice_code_open'))
         self.puzzle_button.setToolTip(t('puzzle_select_tooltip', name=name))
         self.puzzle_button.setAccessibleName(t('puzzle_select_tooltip', name=name))
         self.chapter_header.setText(t('chapter_title') if puzzle.id == 'classic' else name)
@@ -2967,10 +2982,59 @@ def achievement_medal(index, tier, earned):
     return image
 
 
+class PracticeCodeDialog(QDialog):
+    def __init__(self, parent: QWidget, language: str):
+        super().__init__(parent)
+        self.puzzle: Puzzle | None = None
+        t = lambda key: tr(language, key)
+        self.setWindowTitle(t('practice_code_open'))
+        layout = QVBoxLayout(self)
+        self.code = QLineEdit(self)
+        self.code.setAccessibleName(t('practice_code'))
+        prompt = QLabel(t('practice_code_prompt'), self)
+        wrap_to_available_width(prompt)
+        prompt.setBuddy(self.code)
+        layout.addWidget(prompt)
+        layout.addWidget(self.code)
+        self.error = QLabel(t('practice_code_invalid'), self)
+        wrap_to_available_width(self.error)
+        self.error.hide()
+        layout.addWidget(self.error)
+        self.code.textChanged.connect(self.error.hide)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(t('practice_code_open'))
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setDefault(True)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(t('confirm_no'))
+        paste = buttons.addButton(t('practice_code_paste'), QDialogButtonBox.ButtonRole.ActionRole)
+        paste.setAutoDefault(False)
+        paste.clicked.connect(self.paste_code)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.resize(420, self.sizeHint().height())
+        self.code.setFocus()
+
+    def paste_code(self) -> None:
+        self.code.setFocus()
+        self.code.selectAll()
+        self.code.paste()
+
+    def accept(self) -> None:
+        try:
+            self.puzzle = puzzle_from_practice_code(self.code.text())
+        except ValueError:
+            self.error.show()
+            self.code.setFocus()
+            self.code.selectAll()
+            return
+        super().accept()
+
+
 class PracticePuzzleDialog(QDialog):
     """An independent practice board with the standard movement and hints."""
     def __init__(self, owner: MainWindow, *, daily: DailyChallengeSpec | None = None,
-                 dialog_parent: QWidget | None = None):
+                 dialog_parent: QWidget | None = None, puzzle: Puzzle | None = None):
         super().__init__(owner if dialog_parent is None else dialog_parent)
         self.owner = owner
         self.game = GameModel()
@@ -2996,6 +3060,23 @@ class PracticePuzzleDialog(QDialog):
         controls.addWidget(self.restart_button)
         controls.addStretch()
         layout.addLayout(controls)
+
+        if daily is None:
+            code_row = QHBoxLayout()
+            self.code_field = QLineEdit(self)
+            self.code_field.setReadOnly(True)
+            self.code_field.setAccessibleName(self.t('practice_code'))
+            self.copy_code_button = QPushButton(self.t('practice_code_copy'), self)
+            self.copy_code_button.setAutoDefault(False)
+            self.copy_code_button.clicked.connect(self.copy_puzzle_code)
+            open_button = QPushButton(self.t('practice_code_open'), self)
+            open_button.setAutoDefault(False)
+            open_button.clicked.connect(self.open_puzzle_code)
+            code_row.addWidget(QLabel(self.t('practice_code'), self))
+            code_row.addWidget(self.code_field, 1)
+            code_row.addWidget(self.copy_code_button)
+            code_row.addWidget(open_button)
+            layout.addLayout(code_row)
 
         self.status = QLabel(self)
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -3033,11 +3114,13 @@ class PracticePuzzleDialog(QDialog):
         self.timer = QTimer(self, interval=250)
         self.timer.timeout.connect(self.refresh)
         self.finished.connect(self.timer.stop)
-        if daily is None:
-            self.new_puzzle()
-        else:
+        if daily is not None:
             self.game.select_layout(daily.layout)
             self._reset_board_display()
+        elif puzzle is not None:
+            self._select_random_layout(puzzle)
+        else:
+            self.new_puzzle()
         self.timer.start()
 
     def t(self, key: str, **kwargs: object) -> str:
@@ -3050,7 +3133,22 @@ class PracticePuzzleDialog(QDialog):
     def new_puzzle(self) -> None:
         if not self._confirm_leave():
             return
-        self.game.select_layout(random_puzzle(self.difficulty.currentData(), previous=self.game.layout))
+        self._select_random_layout(random_puzzle(self.difficulty.currentData(), previous=self.game.layout))
+
+    def copy_puzzle_code(self) -> None:
+        QApplication.clipboard().setText(self.code_field.text())
+        self.copy_code_button.setText(self.t('practice_code_copied'))
+
+    def open_puzzle_code(self) -> None:
+        puzzle = self.owner._prompt_practice_code(self)
+        if puzzle is not None and self._confirm_leave():
+            self._select_random_layout(puzzle)
+
+    def _select_random_layout(self, puzzle: Puzzle) -> None:
+        self.game.select_layout(puzzle)
+        self.difficulty.setCurrentIndex(self.difficulty.findData(difficulty_for_steps(puzzle.minimum_steps)))
+        self.code_field.setText(practice_code(puzzle))
+        self.copy_code_button.setText(self.t('practice_code_copy'))
         self._reset_board_display()
 
     def restart_puzzle(self) -> None:

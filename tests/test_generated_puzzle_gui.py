@@ -204,6 +204,132 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_practice_code_controls_preserve_progress_until_a_valid_open(self):
+        from PySide6.QtWidgets import QLineEdit, QPushButton
+        from huarongdao.challenge import DailyChallengeSpec
+        from huarongdao.generated_puzzles import practice_code, random_puzzle
+        from huarongdao.gui import MainWindow, PracticePuzzleDialog
+
+        window = MainWindow()
+        classic = window.game
+        try:
+            target = random_puzzle('extreme')
+            code = practice_code(target)
+            for language, _ in LANGUAGES:
+                window.set_language(language, persist=False)
+                with self.subTest(language=language):
+                    dialog = PracticePuzzleDialog(window)
+                    try:
+                        open_code = next(b for b in dialog.findChildren(QPushButton)
+                                         if b.text() == tr(language, 'practice_code_open'))
+                        self.assertTrue(dialog.code_field.isReadOnly())
+                        dialog.hint()
+                        hint = dialog.board.solution_hint
+                        dialog.move((hint.piece,), hint.dx, hint.dy, 1)
+                        opening = dialog.game.layout
+                        before = dialog.game.positions
+                        dialog.copy_code_button.click()
+                        self.assertEqual(self.app.clipboard().text(), practice_code(opening))
+                        self.assertEqual(dialog.copy_code_button.text(), tr(language, 'practice_code_copied'))
+
+                        with (patch.object(window, '_prompt_practice_code', side_effect=[None, target, target]),
+                              patch.object(window, '_confirm_discard', side_effect=[False, True]) as confirm):
+                            for _ in range(2):
+                                open_code.click()
+                                self.assertEqual((dialog.game.layout, dialog.game.positions, dialog.game.steps),
+                                                 (opening, before, 1))
+                                self.assertEqual(dialog.code_field.text(), practice_code(opening))
+                            self.assertEqual(confirm.call_count, 1)
+                            open_code.click()
+                            self.assertEqual(confirm.call_count, 2)
+                        self.assertEqual((dialog.game.layout, dialog.game.positions), (target, target.positions))
+                        self.assertEqual((dialog.game.steps, dialog.game.elapsed), (0, 0))
+                        self.assertEqual(dialog.difficulty.currentData(), 'extreme')
+                        self.assertEqual(dialog.code_field.text(), code)
+                        self.assertFalse(dialog.board._motion.starts)
+                        dialog.reject()
+                    finally:
+                        dialog.deleteLater()
+            daily = PracticePuzzleDialog(window, daily=DailyChallengeSpec(date(2024, 2, 29)))
+            try:
+                self.assertFalse(daily.findChildren(QLineEdit))
+                daily.reject()
+            finally:
+                daily.deleteLater()
+            self.assertIs(window.game, classic)
+            self.assertEqual(classic.steps, 0)
+        finally:
+            self.app.clipboard().clear()
+            window.close()
+
+    def test_open_by_code_menu_retries_and_pauses_classic_without_replacing_it(self):
+        from PySide6.QtWidgets import QDialog, QPushButton
+        from huarongdao.generated_puzzles import practice_code, random_puzzle
+        from huarongdao.gui import MainWindow, PracticeCodeDialog, PracticePuzzleDialog
+
+        with TemporaryDirectory() as directory:
+            window = MainWindow()
+            try:
+                window.enable_progress(Path(directory))
+                classic = window.game
+                now = [0.0]
+                classic.clock = lambda: now[0]
+                window._make_move(8, 1, 0, 1)
+                saved = (Path(directory) / 'progress.json').read_bytes()
+                positions = classic.positions
+                target = random_puzzle('expert')
+                code = practice_code(target)
+
+                for language, _ in LANGUAGES:
+                    window.set_language(language, persist=False)
+                    self.assertIn(window.practice_code_action, window.puzzle_menu.actions())
+                    self.assertEqual(window.practice_code_action.text(), tr(language, 'practice_code_open'))
+
+                    def visit(dialog, *, cancel=False):
+                        self.assertTrue(classic.paused)
+                        now[0] += 5
+                        if isinstance(dialog, PracticeCodeDialog):
+                            dialog.code.setText('bad')
+                            dialog.accept()
+                            self.assertFalse(dialog.error.isHidden())
+                            self.assertIsNone(dialog.puzzle)
+                            self.assertNotEqual(dialog.result(), QDialog.DialogCode.Accepted)
+                            if cancel:
+                                dialog.reject()
+                                return dialog.result()
+                            self.app.clipboard().setText(f'  {code.lower()}  ')
+                            paste = next(b for b in dialog.findChildren(QPushButton)
+                                         if b.text() == tr(language, 'practice_code_paste'))
+                            paste.click()
+                            self.assertFalse(dialog.code.text().startswith('bad'))
+                            self.assertTrue(dialog.error.isHidden())
+                            dialog.accept()
+                            self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+                        else:
+                            self.assertIsInstance(dialog, PracticePuzzleDialog)
+                            self.assertEqual(dialog.game.layout, target)
+                            self.assertEqual(dialog.game.steps, 0)
+                            self.assertEqual(dialog.difficulty.currentData(), 'expert')
+                            self.assertEqual(dialog.code_field.text(), code)
+                            dialog.reject()
+                        return dialog.result()
+
+                    with (patch.object(window, '_exec_preferences_dialog', side_effect=visit) as opened,
+                          patch('huarongdao.gui.random_puzzle') as reroll):
+                        window.practice_code_action.trigger()
+                        self.assertEqual(opened.call_count, 2)
+                        reroll.assert_not_called()
+                    with patch.object(window, '_exec_preferences_dialog', side_effect=lambda d: visit(d, cancel=True)) as opened:
+                        window.practice_code_action.trigger()
+                        self.assertEqual(opened.call_count, 1)
+                    self.assertIs(window.game, classic)
+                    self.assertTrue(classic.running)
+                    self.assertEqual((classic.positions, classic.steps, classic.elapsed), (positions, 1, 0))
+                    self.assertEqual((Path(directory) / 'progress.json').read_bytes(), saved)
+            finally:
+                self.app.clipboard().clear()
+                window.close()
+
     def test_closed_challenge_overview_releases_widgets(self):
         from PySide6.QtCore import QCoreApplication, QEvent
         from PySide6.QtWidgets import QDialog, QTabWidget

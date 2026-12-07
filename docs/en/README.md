@@ -1,12 +1,12 @@
 [简体中文](../../README.md) · [繁體中文](../../docs/zh-TW/README.md) · [English](../../docs/en/README.md)
 
-# Three Kingdoms Klotski (V0.14.0)
+# Three Kingdoms Klotski (V0.15.0)
 
 [![Windows CI](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml/badge.svg)](https://github.com/OrangePerfume/SanGuoHuaRongDao/actions/workflows/ci.yml) [![MIT License](https://img.shields.io/badge/license-MIT-yellow.svg)](../../LICENSE)
 
 A fully offline sliding-block puzzle for **Windows 10 / 11**, featuring the classic *Heng Dao Li Ma* layout, a richly colored wooden board, and Three Kingdoms character illustrations. It brings back the **gameplay**, not the monochrome display.
 
-**V0.14.0** adds daily record history and random puzzle replay.
+**V0.15.0** adds offline codes for sharing and reopening random puzzles.
 
 Settings controls background dimming, board opacity and animation speed; the language menu remains in the header. The selection plaque is beside the board; multi-selection retains full names. The hint card displays recommendations and has a separate clear button. Gameplay instructions can be expanded or collapsed.
 
@@ -18,6 +18,7 @@ Settings controls background dimming, board opacity and animation speed; the lan
 
 - Daily records show your current and longest streaks. If you haven’t completed today’s challenge, the current streak counts through yesterday. Select a saved score to practice its original puzzle with hints, undo, and replay while keeping the recorded score intact.
 - Open **Challenge records → Daily records** to review your best moves, time, and rating by date. Daily records saved by V0.13.0 are included.
+- Copy the code in random practice or go straight to the layout with **Puzzles → Open by code**. Use **Paste** to enter the code. If the code is invalid, correct it in the same dialog. Opening the layout resets the move counter and timer.
 - In random practice, choose **Replay puzzle** to reset the move counter and timer for the current layout.
 - In practice, press Ctrl+Z to undo or R to replay the current puzzle.
 

@@ -12,7 +12,7 @@ def smoke_test() -> int:
     from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import QApplication
     from shiboken6 import delete
-    from huarongdao.gui import ASSETS, PORTRAITS, MainWindow, PracticePuzzleDialog, font
+    from huarongdao.gui import ASSETS, PORTRAITS, MainWindow, PracticeCodeDialog, PracticePuzzleDialog, font
     from huarongdao.hint import format_hint
     from huarongdao.puzzles import PUZZLES
 
@@ -114,8 +114,11 @@ def smoke_test() -> int:
                 window._leave_challenge()
             if window.game is not classic or window.game.steps:
                 raise RuntimeError('Classic progress isolation failed')
+            saved_progress = (Path(td) / 'progress.json').read_bytes()
             practice = PracticePuzzleDialog(window)
             try:
+                opening = practice.game.layout
+                code = practice.code_field.text()
                 practice.hint()
                 hint = practice.board.solution_hint
                 if hint is None or hint.remaining != practice.game.layout.minimum_steps:
@@ -123,8 +126,30 @@ def smoke_test() -> int:
                 practice.move((hint.piece,), hint.dx, hint.dy, 1)
                 if practice.game.steps != 1 or window.game.steps:
                     raise RuntimeError('Random puzzle move or classic state isolation failed')
+                if practice.code_field.text() != code:
+                    raise RuntimeError('A move changed the opening puzzle code')
             finally:
                 delete(practice)
+            prompt = PracticeCodeDialog(window, window.language)
+            try:
+                prompt.code.setText(code[:-1])
+                prompt.accept()
+                if prompt.puzzle is not None or prompt.error.isHidden():
+                    raise RuntimeError('Invalid puzzle code handling failed')
+                prompt.code.setText(code.lower())
+                prompt.accept()
+                if prompt.puzzle != opening:
+                    raise RuntimeError('Puzzle code opened a different layout')
+                replay = PracticePuzzleDialog(window, puzzle=prompt.puzzle)
+                try:
+                    if replay.game.positions != opening.positions or replay.game.steps or replay.game.elapsed:
+                        raise RuntimeError('Puzzle code did not open a fresh practice session')
+                finally:
+                    delete(replay)
+            finally:
+                delete(prompt)
+            if (Path(td) / 'progress.json').read_bytes() != saved_progress:
+                raise RuntimeError('Opening a puzzle code modified the classic save')
             from huarongdao.achievements import AchievementStore
             from huarongdao.campaign import CampaignRecords, CampaignSession, CampaignStatus
             from huarongdao.gui import achievement_medal

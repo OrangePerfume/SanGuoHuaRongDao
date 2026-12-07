@@ -14,6 +14,10 @@ QDialog QComboBox { background:#F8E9CB; color:#54341E; border:1px solid #C59B6C;
     border-radius:6px; padding:6px 10px; min-height:24px; }
 QDialog QComboBox QAbstractItemView { background:#F8E9CB; color:#54341E;
     selection-background-color:#79532E; selection-color:#F8E8C4; }
+QDialog QLineEdit { background:#F8E9CB; color:#54341E; border:1px solid #C59B6C;
+    border-radius:6px; padding:6px 8px; selection-background-color:#79532E;
+    selection-color:#F8E8C4; }
+QDialog QLineEdit:focus { border-color:#79532E; }
 QDialog QSlider::groove:horizontal { height:7px; border-radius:3px; background:#DCC399; }
 QDialog QSlider::sub-page:horizontal { background:#A67A41; border-radius:3px; }
 QDialog QSlider::handle:horizontal { background:#79532E; border:1px solid #C99B59;
