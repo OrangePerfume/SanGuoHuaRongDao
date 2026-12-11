@@ -2,6 +2,13 @@
 
 # Changelog
 
+## V1.0.0
+
+- Open **Puzzles → Practice calendar** to practice today’s puzzle or a past daily puzzle, even without a completed challenge. Practice does not write daily challenge scores.
+- Solve today’s daily puzzle in practice to mark the date on the calendar. The calendar shows the days checked in out of the total days in the month. Check-ins are saved locally, counted once per day, and still visible after restarting the game.
+- Past daily puzzles remain available for practice. Past puzzles, random practice, and official daily challenges do not count toward today’s check-in.
+- Copy a daily puzzle’s opening code in practice. Use **Open by code** to replay the same layout offline.
+
 ## V0.15.0 — 2026-12-07
 
 - Copy or paste an offline puzzle code in random practice to reopen the exact starting layout at its matching difficulty.

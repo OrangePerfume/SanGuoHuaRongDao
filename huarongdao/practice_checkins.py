@@ -1,0 +1,62 @@
+"""Local monthly practice check-ins, independent of challenge scores."""
+from calendar import monthrange
+from datetime import date
+import json
+import os
+from pathlib import Path
+import tempfile
+
+
+class PracticeCheckins:
+    """Write only while holding the application's progress lock."""
+
+    def __init__(self, directory: Path):
+        self.directory = Path(directory)
+
+    def _path(self, year: int, month: int) -> Path:
+        return self.directory / f'practice-checkins-v1-{year:04d}-{month:02d}.json'
+
+    def load_month(self, year: int, month: int) -> frozenset[int]:
+        try:
+            with self._path(year, month).open('rb') as source:
+                raw = source.read(1025)
+        except FileNotFoundError:
+            return frozenset()
+        if len(raw) > 1024:
+            raise ValueError('Practice check-in file too large')
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError('Invalid practice check-in file') from exc
+        if (not isinstance(data, dict) or set(data) != {'schema', 'month', 'days'}
+                or type(data['schema']) is not int or data['schema'] != 1
+                or data['month'] != f'{year:04d}-{month:02d}'):
+            raise ValueError('Invalid practice check-in month')
+        days = data['days']
+        if (not isinstance(days, list) or any(type(day) is not int or not 1 <= day <= monthrange(year, month)[1]
+                                             for day in days) or len(set(days)) != len(days)):
+            raise ValueError('Invalid practice check-in days')
+        return frozenset(days)
+
+    def mark(self, day: date) -> bool:
+        days = self.load_month(day.year, day.month)
+        if day.day in days:
+            return False
+        target = self._path(day.year, day.month)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.directory,
+                                             prefix='.practice-checkins-', suffix='.tmp', delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump({'schema': 1, 'month': day.isoformat()[:7], 'days': sorted(days | {day.day})}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return True
