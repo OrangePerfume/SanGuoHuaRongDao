@@ -205,7 +205,7 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                 window.close()
 
     def test_practice_code_controls_preserve_progress_until_a_valid_open(self):
-        from PySide6.QtWidgets import QLineEdit, QPushButton
+        from PySide6.QtWidgets import QPushButton
         from huarongdao.challenge import DailyChallengeSpec
         from huarongdao.generated_puzzles import practice_code, random_puzzle
         from huarongdao.gui import MainWindow, PracticePuzzleDialog
@@ -252,7 +252,7 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                         dialog.deleteLater()
             daily = PracticePuzzleDialog(window, daily=DailyChallengeSpec(date(2024, 2, 29)))
             try:
-                self.assertFalse(daily.findChildren(QLineEdit))
+                self.assertEqual(daily.code_field.text(), practice_code(daily.game.layout))
                 daily.reject()
             finally:
                 daily.deleteLater()
@@ -261,6 +261,167 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
         finally:
             self.app.clipboard().clear()
             window.close()
+
+    def test_daily_practice_by_date_shares_an_unplayed_layout_without_saving_a_result(self):
+        from PySide6.QtCore import QDate
+        from PySide6.QtWidgets import QPushButton
+        from huarongdao.challenge import DailyChallengeSpec
+        from huarongdao.generated_puzzles import puzzle_from_practice_code
+        from huarongdao.gui import DailyPracticeCalendarDialog, MainWindow, PracticePuzzleDialog
+        from huarongdao.practice_checkins import PracticeCheckins
+
+        today = date(2026, 12, 10)
+        chosen = date(2024, 2, 29)
+        spec = DailyChallengeSpec(chosen)
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            window = MainWindow()
+            try:
+                window.enable_progress(folder)
+                window._make_move(8, 1, 0, 1)
+                classic = window.game
+                saved = (folder / 'progress.json').read_bytes()
+                record = ChallengeRecords(folder, spec)
+                self.assertFalse(record.path.exists())
+                for language, _ in LANGUAGES:
+                    window.set_language(language, persist=False)
+                    self.assertEqual(window.daily_practice_action.text(), tr(language, 'daily_practice_by_date'))
+
+                    def visit(dialog, *, cancel=False):
+                        self.assertTrue(classic.paused)
+                        if isinstance(dialog, PracticePuzzleDialog):
+                            self.assertEqual(dialog.game.layout, spec.layout)
+                            self.assertFalse(any(button.text() == tr(language, 'daily_practice_back')
+                                                 for button in dialog.findChildren(QPushButton)))
+                            dialog.copy_code_button.click()
+                            self.assertEqual(puzzle_from_practice_code(self.app.clipboard().text()), spec.layout)
+                            for move in shortest_path(spec.layout.positions):
+                                index = index_for_solver_move(dialog.game.positions, move)
+                                dialog.move((index,), move.target % BOARD_W - move.source % BOARD_W,
+                                            move.target // BOARD_W - move.source // BOARD_W, 1)
+                            self.assertTrue(dialog.game.finished)
+                            self.assertFalse(record.path.exists())
+                            dialog.reject()
+                        else:
+                            self.assertIsInstance(dialog, DailyPracticeCalendarDialog)
+                            day = dialog.day
+                            self.assertEqual(day.date().toPython(), today)
+                            self.assertEqual(day.maximumDate().toPython(), today)
+                            day.setDate(QDate(chosen.year, chosen.month, chosen.day))
+                            today_button = next(button for button in dialog.findChildren(QPushButton)
+                                                if button.text() == tr(language, 'daily_practice_today'))
+                            today_button.click()
+                            self.assertEqual(day.date().toPython(), today)
+                            day.setDate(QDate(chosen.year, chosen.month, chosen.day))
+                            if not cancel:
+                                dialog.start_practice()
+                            dialog.reject()
+                        return dialog.result()
+
+                    with patch('huarongdao.gui.date') as calendar:
+                        calendar.today.return_value = today
+                        with patch.object(window, '_exec_preferences_dialog', side_effect=visit) as opened:
+                            window.daily_practice_action.trigger()
+                            self.assertEqual(opened.call_count, 2)
+                        with patch.object(window, '_exec_preferences_dialog',
+                                          side_effect=lambda dialog: visit(dialog, cancel=True)) as opened:
+                            window.daily_practice_action.trigger()
+                            self.assertEqual(opened.call_count, 1)
+                    self.assertIs(window.game, classic)
+                    self.assertTrue(classic.running)
+                    self.assertEqual(classic.steps, 1)
+                    self.assertEqual((folder / 'progress.json').read_bytes(), saved)
+                    self.assertFalse(record.path.exists())
+                    self.assertFalse(PracticeCheckins(folder).load_month(chosen.year, chosen.month))
+            finally:
+                self.app.clipboard().clear()
+                window.close()
+
+    def test_practice_calendar_marks_today_once_and_keeps_challenge_scores_separate(self):
+        from PySide6.QtCore import QDate
+        from huarongdao.challenge import DailyChallengeSpec
+        from huarongdao.gui import DailyPracticeCalendarDialog, MainWindow, PracticePuzzleDialog
+        from huarongdao.practice_checkins import PracticeCheckins
+        from shiboken6 import delete
+
+        today = date(2024, 2, 29)
+        qt_today = QDate(2024, 2, 29)
+        spec = DailyChallengeSpec(today)
+        with TemporaryDirectory() as directory, patch('huarongdao.gui.date') as calendar:
+            calendar.today.return_value = today
+            folder = Path(directory)
+            window = MainWindow()
+            window.enable_progress(folder)
+            try:
+                checkins = PracticeCheckins(folder)
+                scores = ChallengeRecords(folder, spec)
+                self.assertTrue(window._start_challenge(spec))
+                for move in shortest_path(spec.layout.positions):
+                    index = index_for_solver_move(window.game.positions, move)
+                    window._make_move(index, move.target % BOARD_W - move.source % BOARD_W,
+                                      move.target // BOARD_W - move.source // BOARD_W, 1)
+                self.assertTrue(window._challenge_saved)
+                saved_scores = scores.path.read_bytes()
+                window._leave_challenge()
+                self.assertEqual(checkins.load_month(2024, 2), frozenset())
+
+                def solve(practice):
+                    for move in shortest_path(spec.layout.positions):
+                        index = index_for_solver_move(practice.game.positions, move)
+                        practice.move((index,), move.target % BOARD_W - move.source % BOARD_W,
+                                      move.target // BOARD_W - move.source // BOARD_W, 1)
+                    self.assertTrue(practice.game.finished)
+
+                for args in ({'puzzle': spec.layout}, {'daily': spec}):
+                    other = PracticePuzzleDialog(window, **args)
+                    try:
+                        if 'daily' in args:
+                            calendar.today.return_value = today + timedelta(days=1)
+                        solve(other)
+                    finally:
+                        calendar.today.return_value = today
+                        delete(other)
+                    self.assertFalse(checkins.load_month(2024, 2))
+
+                picker = DailyPracticeCalendarDialog(window)
+                try:
+                    self.assertEqual(picker.calendar.checked_dates, set())
+
+                    def play(practice):
+                        self.assertIsInstance(practice, PracticePuzzleDialog)
+                        solve(practice)
+                        self.assertIn(tr(window.language, 'daily_checkin_complete'), practice.status.text())
+                        practice.reject()
+                        return practice.result()
+
+                    with patch.object(window, '_exec_preferences_dialog', side_effect=play):
+                        picker.start_practice()
+                        picker.start_practice()
+                    self.assertEqual(checkins.load_month(2024, 2), {29})
+                    self.assertEqual(picker.calendar.checked_dates, {qt_today})
+                    self.assertIn(tr(window.language, 'daily_checkin_summary', count=1, days=29),
+                                  picker.summary.text())
+                    picker.calendar.setCurrentPage(2024, 1)
+                    self.assertFalse(picker.calendar.checked_dates)
+                    picker.go_today()
+                    self.assertEqual(picker.calendar.checked_dates, {qt_today})
+                finally:
+                    delete(picker)
+                self.assertEqual(scores.path.read_bytes(), saved_scores)
+            finally:
+                if window.challenge is not None:
+                    window._leave_challenge()
+                window.close()
+            reopened = MainWindow()
+            try:
+                reopened.enable_progress(folder)
+                picker = DailyPracticeCalendarDialog(reopened)
+                try:
+                    self.assertEqual(picker.calendar.checked_dates, {qt_today})
+                finally:
+                    delete(picker)
+            finally:
+                reopened.close()
 
     def test_open_by_code_menu_retries_and_pauses_classic_without_replacing_it(self):
         from PySide6.QtWidgets import QDialog, QPushButton

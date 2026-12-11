@@ -2,23 +2,25 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
     QEasingCurve, QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal,
-    QSettings, QSignalBlocker, QStandardPaths, QLockFile, QUrl,
+    QSettings, QSignalBlocker, QStandardPaths, QLockFile, QUrl, QDate, QLocale,
 )
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetrics, QIcon, QKeySequence, QLinearGradient,
-    QAction, QActionGroup, QPainter, QPainterPath, QPen, QPixmap, QShortcut, QDesktopServices,
+    QAction, QActionGroup, QPainter, QPainterPath, QPen, QPixmap, QShortcut, QDesktopServices, QTextCharFormat,
 )
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
     QMenu, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
     QDialog, QDialogButtonBox, QFormLayout, QSlider, QGridLayout, QProgressBar,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-    QStyle, QStyleOptionButton, QStylePainter, QTabWidget, QLineEdit,
+    QStyle, QStyleOptionButton, QStylePainter, QTabWidget, QLineEdit, QDateEdit, QCalendarWidget,
 )
 
 from . import __version__
@@ -41,6 +43,7 @@ from .hint import NextMove, next_move, format_hint
 from .motion import ANIMATION_DURATIONS_MS, MotionTrack
 from .records import RecordStore
 from .progress import InvalidProgress, Profile, ProgressStore
+from .practice_checkins import PracticeCheckins
 from .puzzles import PUZZLES, Puzzle
 from .theme import board_layout, plaque_geometry, normalize_dimming, normalize_board_opacity
 from .i18n import LANGUAGES, HELP_IDS, DEFAULT_LANGUAGE, normalize_language, piece_name, selected_names, tr
@@ -1061,7 +1064,10 @@ class MainWindow(QMainWindow):
         self.random_puzzle_action = self.puzzle_menu.addAction('')
         self.random_puzzle_action.triggered.connect(lambda: self._open_practice())
         self.practice_code_action = self.puzzle_menu.addAction('')
-        self.practice_code_action.triggered.connect(lambda: self._open_practice(by_code=True))
+        self.practice_code_action.triggered.connect(
+            lambda: self._open_practice(choose=lambda: self._prompt_practice_code(self)))
+        self.daily_practice_action = self.puzzle_menu.addAction('')
+        self.daily_practice_action.triggered.connect(self._open_daily_practice_calendar)
         self.puzzle_button.setMenu(self.puzzle_menu)
         self.puzzle_menu.aboutToShow.connect(self._refresh_puzzle_labels)
         titlebar.addWidget(self.puzzle_button)
@@ -2517,22 +2523,28 @@ class MainWindow(QMainWindow):
         self._update_stats()
 
     def _open_practice(self, *, daily: DailyChallengeSpec | None = None,
-                       dialog_parent: QWidget | None = None, by_code: bool = False) -> None:
+                       dialog_parent: QWidget | None = None,
+                       choose: Callable[[], Puzzle | None] | None = None) -> None:
         if self.challenge is not None or self._challenge_transition:
             return
-        was_running = self.game.running
-        if was_running:
-            self.game.toggle_pause()
-            self._update_stats()
-        try:
-            puzzle = self._prompt_practice_code(self) if by_code else None
-            if by_code and puzzle is None:
+        with self._pause_for_practice():
+            puzzle = choose() if choose is not None else None
+            if choose is not None and puzzle is None:
                 return
             dialog = PracticePuzzleDialog(self, daily=daily, dialog_parent=dialog_parent, puzzle=puzzle)
             try:
                 self._exec_preferences_dialog(dialog)
             finally:
                 dialog.deleteLater()
+
+    @contextmanager
+    def _pause_for_practice(self):
+        was_running = self.game.running
+        if was_running:
+            self.game.toggle_pause()
+            self._update_stats()
+        try:
+            yield
         finally:
             if was_running:
                 self.game.toggle_pause()
@@ -2547,6 +2559,16 @@ class MainWindow(QMainWindow):
             return None
         finally:
             dialog.deleteLater()
+
+    def _open_daily_practice_calendar(self) -> None:
+        if self.challenge is not None or self._challenge_transition:
+            return
+        with self._pause_for_practice():
+            dialog = DailyPracticeCalendarDialog(self)
+            try:
+                self._exec_preferences_dialog(dialog)
+            finally:
+                dialog.deleteLater()
 
     def _open_achievements(self) -> None:
         if self.challenge is not None:
@@ -2813,6 +2835,7 @@ class MainWindow(QMainWindow):
         name = t(self.board.title_key or 'puzzle_' + puzzle.id)
         self.random_puzzle_action.setText(t('random_puzzle'))
         self.practice_code_action.setText(t('practice_code_open'))
+        self.daily_practice_action.setText(t('daily_practice_by_date'))
         self.puzzle_button.setToolTip(t('puzzle_select_tooltip', name=name))
         self.puzzle_button.setAccessibleName(t('puzzle_select_tooltip', name=name))
         self.chapter_header.setText(t('chapter_title') if puzzle.id == 'classic' else name)
@@ -3031,12 +3054,138 @@ class PracticeCodeDialog(QDialog):
         super().accept()
 
 
+class PracticeCalendar(QCalendarWidget):
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.checked_dates: set[QDate] = set()
+
+    def set_checked_dates(self, dates: set[QDate]) -> None:
+        for day in self.checked_dates - dates:
+            self.setDateTextFormat(day, QTextCharFormat())
+        completed = QTextCharFormat()
+        completed.setBackground(QColor('#F9DBA0'))
+        completed.setForeground(QColor('#6A3B15'))
+        completed.setFontWeight(QFont.Weight.Bold)
+        for day in dates - self.checked_dates:
+            self.setDateTextFormat(day, completed)
+        self.checked_dates = dates
+        self.updateCells()
+
+    def paintCell(self, painter: QPainter, rect: QRect, day: QDate) -> None:
+        super().paintCell(painter, rect, day)
+        if day in self.checked_dates:
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor('#BA6516'))
+            painter.drawEllipse(QRect(rect.center().x() - 2, rect.bottom() - 5, 5, 5))
+            painter.restore()
+
+
+class DailyPracticeCalendarDialog(QDialog):
+    def __init__(self, owner: MainWindow):
+        super().__init__(owner)
+        self.owner = owner
+        self.store = PracticeCheckins(owner.record_directory)
+        self.setWindowTitle(self.t('daily_practice_by_date'))
+        self.resize(480, 410)
+        layout = QVBoxLayout(self)
+        prompt = QLabel(self.t('daily_practice_date_prompt'), self)
+        wrap_to_available_width(prompt)
+        layout.addWidget(prompt)
+
+        self.calendar = PracticeCalendar(self)
+        self.calendar.setLocale(QLocale(owner.language.replace('-', '_')))
+        self.calendar.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
+        self.calendar.setAccessibleName(self.t('daily_practice_by_date'))
+        layout.addWidget(self.calendar, 1)
+        self.summary = QLabel(self)
+        wrap_to_available_width(self.summary)
+        layout.addWidget(self.summary)
+
+        today = date.today()
+        current = QDate(today.year, today.month, today.day)
+        self.day = QDateEdit(current, self)
+        self.day.setLocale(self.calendar.locale())
+        self.day.setDisplayFormat('yyyy-MM-dd')
+        self.day.setKeyboardTracking(False)
+        self.day.setAccessibleName(self.t('daily_history_date'))
+        self.day.setDateRange(QDate(1, 1, 1), current)
+        self.calendar.setDateRange(self.day.minimumDate(), current)
+        self.calendar.setSelectedDate(current)
+        self.day.dateChanged.connect(self.calendar.setSelectedDate)
+        self.calendar.selectionChanged.connect(lambda: self.day.setDate(self.calendar.selectedDate()))
+        self.calendar.selectionChanged.connect(self.update_summary)
+        self.calendar.currentPageChanged.connect(self.reload_month)
+        row = QHBoxLayout()
+        row.addWidget(QLabel(self.t('daily_history_date'), self))
+        row.addWidget(self.day, 1)
+        today_button = QPushButton(self.t('daily_practice_today'), self)
+        today_button.setAutoDefault(False)
+        today_button.clicked.connect(self.go_today)
+        row.addWidget(today_button)
+        layout.addLayout(row)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText(self.t('dialog_close'))
+        start = buttons.addButton(self.t('daily_practice_start'), QDialogButtonBox.ButtonRole.ActionRole)
+        start.setDefault(True)
+        start.clicked.connect(self.start_practice)
+        buttons.rejected.connect(self.reject)
+        self.calendar.activated.connect(self.start_practice)
+        layout.addWidget(buttons)
+        self.reload_month()
+
+    def t(self, key: str, **kwargs: object) -> str:
+        return tr(self.owner.language, key, **kwargs)
+
+    def reload_month(self) -> None:
+        year, month = self.calendar.yearShown(), self.calendar.monthShown()
+        self.read_error = False
+        try:
+            days = self.store.load_month(year, month)
+        except (OSError, ValueError):
+            days = frozenset()
+            self.read_error = True
+        self.calendar.set_checked_dates({QDate(year, month, day) for day in days})
+        self.update_summary()
+
+    def update_summary(self) -> None:
+        if self.read_error:
+            self.summary.setText(self.t('daily_checkin_read_error'))
+            return
+        month = QDate(self.calendar.yearShown(), self.calendar.monthShown(), 1)
+        parts = [self.t('daily_checkin_summary', count=len(self.calendar.checked_dates), days=month.daysInMonth())]
+        if self.calendar.selectedDate() in self.calendar.checked_dates:
+            parts.append(self.t('daily_checkin_complete'))
+        self.summary.setText(' · '.join(parts))
+
+    def go_today(self) -> None:
+        today = date.today()
+        current = QDate(today.year, today.month, today.day)
+        self.day.setMaximumDate(current)
+        self.calendar.setMaximumDate(current)
+        self.calendar.setSelectedDate(current)
+        self.calendar.showSelectedDate()
+
+    def start_practice(self) -> None:
+        self.day.interpretText()
+        day = self.day.date().toPython()
+        if day > date.today():
+            self.go_today()
+            return
+        self.owner._open_practice(daily=DailyChallengeSpec(day), dialog_parent=self)
+        self.reload_month()
+        self.calendar.setFocus()
+
+
 class PracticePuzzleDialog(QDialog):
     """An independent practice board with the standard movement and hints."""
     def __init__(self, owner: MainWindow, *, daily: DailyChallengeSpec | None = None,
                  dialog_parent: QWidget | None = None, puzzle: Puzzle | None = None):
         super().__init__(owner if dialog_parent is None else dialog_parent)
         self.owner = owner
+        self.daily = daily
+        self._checkin_status = None
         self.game = GameModel()
         title_key = 'daily_practice' if daily is not None else 'random_puzzle'
         self.setWindowTitle(self.t(title_key))
@@ -3061,22 +3210,22 @@ class PracticePuzzleDialog(QDialog):
         controls.addStretch()
         layout.addLayout(controls)
 
+        code_row = QHBoxLayout()
+        self.code_field = QLineEdit(self)
+        self.code_field.setReadOnly(True)
+        self.code_field.setAccessibleName(self.t('practice_code'))
+        self.copy_code_button = QPushButton(self.t('practice_code_copy'), self)
+        self.copy_code_button.setAutoDefault(False)
+        self.copy_code_button.clicked.connect(self.copy_puzzle_code)
+        code_row.addWidget(QLabel(self.t('practice_code'), self))
+        code_row.addWidget(self.code_field, 1)
+        code_row.addWidget(self.copy_code_button)
         if daily is None:
-            code_row = QHBoxLayout()
-            self.code_field = QLineEdit(self)
-            self.code_field.setReadOnly(True)
-            self.code_field.setAccessibleName(self.t('practice_code'))
-            self.copy_code_button = QPushButton(self.t('practice_code_copy'), self)
-            self.copy_code_button.setAutoDefault(False)
-            self.copy_code_button.clicked.connect(self.copy_puzzle_code)
             open_button = QPushButton(self.t('practice_code_open'), self)
             open_button.setAutoDefault(False)
             open_button.clicked.connect(self.open_puzzle_code)
-            code_row.addWidget(QLabel(self.t('practice_code'), self))
-            code_row.addWidget(self.code_field, 1)
-            code_row.addWidget(self.copy_code_button)
             code_row.addWidget(open_button)
-            layout.addLayout(code_row)
+        layout.addLayout(code_row)
 
         self.status = QLabel(self)
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -3101,7 +3250,12 @@ class PracticePuzzleDialog(QDialog):
         self.undo_button.clicked.connect(self.undo)
         self.hint_button = dark_button(self.t('solution_button'), '#79532E', self)
         self.hint_button.clicked.connect(self.hint)
-        exit_button = QPushButton(self.t('daily_practice_back' if daily is not None else 'challenge_return'), self)
+        return_key = 'challenge_return'
+        if isinstance(dialog_parent, DailyPracticeCalendarDialog):
+            return_key = 'daily_practice_calendar_back'
+        elif daily is not None and dialog_parent is not None:
+            return_key = 'daily_practice_back'
+        exit_button = QPushButton(self.t(return_key), self)
         exit_button.clicked.connect(self.reject)
         for button in (self.undo_button, self.hint_button, exit_button):
             actions.addWidget(button)
@@ -3115,8 +3269,7 @@ class PracticePuzzleDialog(QDialog):
         self.timer.timeout.connect(self.refresh)
         self.finished.connect(self.timer.stop)
         if daily is not None:
-            self.game.select_layout(daily.layout)
-            self._reset_board_display()
+            self._select_practice_layout(daily.layout)
         elif puzzle is not None:
             self._select_random_layout(puzzle)
         else:
@@ -3145,8 +3298,11 @@ class PracticePuzzleDialog(QDialog):
             self._select_random_layout(puzzle)
 
     def _select_random_layout(self, puzzle: Puzzle) -> None:
-        self.game.select_layout(puzzle)
         self.difficulty.setCurrentIndex(self.difficulty.findData(difficulty_for_steps(puzzle.minimum_steps)))
+        self._select_practice_layout(puzzle)
+
+    def _select_practice_layout(self, puzzle: Puzzle) -> None:
+        self.game.select_layout(puzzle)
         self.code_field.setText(practice_code(puzzle))
         self.copy_code_button.setText(self.t('practice_code_copy'))
         self._reset_board_display()
@@ -3157,6 +3313,7 @@ class PracticePuzzleDialog(QDialog):
             self._reset_board_display()
 
     def _reset_board_display(self) -> None:
+        self._checkin_status = None
         self.board.clear_animation()
         self.board.clear_selection()
         self._clear_hint()
@@ -3169,7 +3326,20 @@ class PracticePuzzleDialog(QDialog):
             self.board.hide_targets()
             self._clear_hint()
             self.board.animate_group({i: before[i] for i in indices})
+            if self.game.finished and self.daily is not None and self.daily.day == date.today():
+                self._record_checkin(self.daily.day)
             self.refresh()
+
+    def _record_checkin(self, day: date) -> None:
+        if not self.owner._records_writable or self.owner._progress_lock is None:
+            self._checkin_status = 'daily_checkin_readonly'
+            return
+        try:
+            PracticeCheckins(self.owner.record_directory).mark(day)
+        except (OSError, ValueError):
+            self._checkin_status = 'daily_checkin_write_error'
+        else:
+            self._checkin_status = 'daily_checkin_complete'
 
     def undo(self) -> None:
         before = self.game.positions
@@ -3204,6 +3374,8 @@ class PracticePuzzleDialog(QDialog):
                  self.t('random_progress', steps=self.game.steps, time=self.owner._challenge_time(seconds))]
         if self.game.finished:
             parts.append(self.t('random_completed'))
+            if self._checkin_status is not None:
+                parts.append(self.t(self._checkin_status))
         self.status.setText(' · '.join(parts))
         self.undo_button.setEnabled(bool(self.game.history))
         self.restart_button.setEnabled(bool(self.game.steps))

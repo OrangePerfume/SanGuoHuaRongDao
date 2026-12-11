@@ -5,6 +5,46 @@ import traceback
 from datetime import date
 
 
+def _smoke_practice_checkin(window, app) -> None:
+    from PySide6.QtCore import QDate
+    from shiboken6 import delete
+
+    from huarongdao.challenge import DailyChallengeSpec
+    from huarongdao.core import BOARD_W, index_for_solver_move, shortest_path
+    from huarongdao.gui import DailyPracticeCalendarDialog, PracticePuzzleDialog
+    from huarongdao.practice_checkins import PracticeCheckins
+
+    directory = window.record_directory
+    scores = {p: p.read_bytes() for p in directory.glob('challenge-*.json')}
+    spec = DailyChallengeSpec(date.today())
+    today = spec.day
+    route = shortest_path(spec.layout.positions)
+    checkins = PracticeCheckins(directory)
+    for repeat in range(2):
+        practice = PracticePuzzleDialog(window, daily=spec)
+        try:
+            for move in route:
+                index = index_for_solver_move(practice.game.positions, move)
+                practice.move((index,), move.target % BOARD_W - move.source % BOARD_W,
+                              move.target // BOARD_W - move.source // BOARD_W, 1)
+            if not practice.game.finished or checkins.load_month(today.year, today.month) != {today.day}:
+                raise RuntimeError(f'Daily practice check-in failed on attempt {repeat + 1}')
+        finally:
+            delete(practice)
+
+    calendar = DailyPracticeCalendarDialog(window)
+    try:
+        calendar.show()
+        app.processEvents()
+        selected = QDate(today.year, today.month, today.day)
+        if calendar.calendar.checked_dates != {selected} or calendar.grab().isNull():
+            raise RuntimeError('Practice calendar did not restore or render the check-in')
+    finally:
+        delete(calendar)
+    if {p: p.read_bytes() for p in directory.glob('challenge-*.json')} != scores:
+        raise RuntimeError('Daily practice changed official challenge records')
+
+
 def smoke_test() -> int:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from pathlib import Path
@@ -148,8 +188,9 @@ def smoke_test() -> int:
                     delete(replay)
             finally:
                 delete(prompt)
+            _smoke_practice_checkin(window, app)
             if (Path(td) / 'progress.json').read_bytes() != saved_progress:
-                raise RuntimeError('Opening a puzzle code modified the classic save')
+                raise RuntimeError('Practice modified the classic save')
             from huarongdao.achievements import AchievementStore
             from huarongdao.campaign import CampaignRecords, CampaignSession, CampaignStatus
             from huarongdao.gui import achievement_medal
