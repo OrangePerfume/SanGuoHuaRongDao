@@ -3101,6 +3101,10 @@ class DailyPracticeCalendarDialog(QDialog):
         self.summary = QLabel(self)
         wrap_to_available_width(self.summary)
         layout.addWidget(self.summary)
+        self.streaks = QLabel(self)
+        wrap_to_available_width(self.streaks)
+        self.streaks.setToolTip(self.t('daily_checkin_streak_rule'))
+        layout.addWidget(self.streaks)
 
         today = date.today()
         current = QDate(today.year, today.month, today.day)
@@ -3133,10 +3137,23 @@ class DailyPracticeCalendarDialog(QDialog):
         buttons.rejected.connect(self.reject)
         self.calendar.activated.connect(self.start_practice)
         layout.addWidget(buttons)
+        self.date_limit_timer = QTimer(self, interval=15000)
+        self.date_limit_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        self.date_limit_timer.timeout.connect(self._sync_date_limit)
         self.reload_month()
+        self.reload_streaks(today)
 
     def t(self, key: str, **kwargs: object) -> str:
         return tr(self.owner.language, key, **kwargs)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_date_limit()
+        self.date_limit_timer.start()
+
+    def hideEvent(self, event) -> None:
+        self.date_limit_timer.stop()
+        super().hideEvent(event)
 
     def reload_month(self) -> None:
         year, month = self.calendar.yearShown(), self.calendar.monthShown()
@@ -3159,11 +3176,26 @@ class DailyPracticeCalendarDialog(QDialog):
             parts.append(self.t('daily_checkin_complete'))
         self.summary.setText(' · '.join(parts))
 
-    def go_today(self) -> None:
+    def reload_streaks(self, today: date) -> None:
+        try:
+            days = self.store.load_days(today)
+        except (OSError, ValueError):
+            self.streaks.setText(self.t('daily_checkin_streak_read_error'))
+            return
+        current, longest = daily_streaks(days, today)
+        self.streaks.setText(self.t('daily_checkin_streaks', current=current, longest=longest))
+
+    def _sync_date_limit(self) -> QDate:
         today = date.today()
         current = QDate(today.year, today.month, today.day)
-        self.day.setMaximumDate(current)
-        self.calendar.setMaximumDate(current)
+        if current != self.calendar.maximumDate():
+            self.day.setMaximumDate(current)
+            self.calendar.setMaximumDate(current)
+            self.reload_streaks(today)
+        return current
+
+    def go_today(self) -> None:
+        current = self._sync_date_limit()
         self.calendar.setSelectedDate(current)
         self.calendar.showSelectedDate()
 
@@ -3174,7 +3206,9 @@ class DailyPracticeCalendarDialog(QDialog):
             self.go_today()
             return
         self.owner._open_practice(daily=DailyChallengeSpec(day), dialog_parent=self)
+        current = self._sync_date_limit()
         self.reload_month()
+        self.reload_streaks(current.toPython())
         self.calendar.setFocus()
 
 

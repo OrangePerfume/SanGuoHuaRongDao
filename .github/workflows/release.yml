@@ -173,9 +173,9 @@ jobs:
             Write-Host "Creating Release $tag."
             $notePath = ".github/release-notes/$tag.md"
             if (Test-Path -LiteralPath $notePath) {
-              gh release create $tag $asset --title "三国华容道 $tag" --notes-file $notePath --verify-tag
+              gh release create $tag $asset --title "三國華容道 $tag" --notes-file $notePath --verify-tag
             } else {
-              gh release create $tag $asset --title "三国华容道 $tag" --generate-notes --verify-tag
+              gh release create $tag $asset --title "三國華容道 $tag" --generate-notes --verify-tag
             }
           }
           if ($LASTEXITCODE -ne 0) { throw "Release publication failed with exit code $LASTEXITCODE" }

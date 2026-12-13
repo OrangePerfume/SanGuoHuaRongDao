@@ -23,6 +23,20 @@ class PracticeCheckinsTests(unittest.TestCase):
             self.assertEqual(reopened.load_month(2024, 2), {28, 29})
             self.assertEqual(reopened.load_month(2024, 3), {1})
 
+    def test_load_days_reads_existing_months_through_the_requested_day(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'records'
+            store = PracticeCheckins(root)
+            cutoff = date(2024, 3, 1)
+            prior_days = {date(2024, 2, 28), date(2024, 2, 29), cutoff}
+            self.assertEqual(store.load_days(cutoff), set())
+            for day in prior_days | {date(2024, 3, 2)}:
+                store.mark(day)
+            for name in ('practice-checkins-v1-2024-04.json', 'practice-checkins-v1-2024-13.json',
+                         'practice-checkins-v2-2024-01.json', 'daily-challenge.json'):
+                (root / name).write_bytes(b'invalid')
+            self.assertEqual(store.load_days(cutoff), prior_days)
+
     def test_failed_write_and_unreadable_file_preserve_existing_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -39,4 +53,6 @@ class PracticeCheckinsTests(unittest.TestCase):
                 month.write_bytes(bad)
                 with self.assertRaises(ValueError):
                     store.mark(date(2025, 2, 2))
+                with self.assertRaises(ValueError):
+                    store.load_days(date(2025, 3, 1))
                 self.assertEqual(month.read_bytes(), bad)
