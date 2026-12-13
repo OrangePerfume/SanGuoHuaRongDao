@@ -337,6 +337,83 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                 self.app.clipboard().clear()
                 window.close()
 
+    def test_practice_calendar_updates_date_limit_across_new_year(self):
+        from PySide6.QtCore import QDate
+        from huarongdao.challenge import DailyChallengeSpec
+        from huarongdao.gui import DailyPracticeCalendarDialog, MainWindow
+        from huarongdao.practice_checkins import PracticeCheckins
+        from shiboken6 import delete
+
+        before_midnight = date(2026, 12, 31)
+        after_midnight = date(2027, 1, 1)
+        historical = QDate(2026, 12, 30)
+        new_day = QDate(2027, 1, 1)
+        with TemporaryDirectory() as directory, patch('huarongdao.gui.date') as calendar:
+            calendar.today.return_value = before_midnight
+            window = MainWindow()
+            folder = Path(directory)
+            window.enable_progress(folder)
+            checkins = PracticeCheckins(folder)
+            checkins.mark(date(2026, 12, 29))
+            checkins.mark(historical.toPython())
+            picker = DailyPracticeCalendarDialog(window)
+            try:
+                picker.show()
+                self.assertTrue(picker.date_limit_timer.isActive())
+                self.assertEqual(picker.streaks.text(), tr(window.language, 'daily_checkin_streaks',
+                                                           current=2, longest=2))
+                picker.calendar.setSelectedDate(historical)
+                calendar.today.return_value = after_midnight
+                picker.date_limit_timer.timeout.emit()
+
+                self.assertEqual(picker.calendar.maximumDate(), new_day)
+                self.assertEqual(picker.day.maximumDate(), new_day)
+                self.assertEqual(picker.calendar.selectedDate(), historical)
+                self.assertEqual(picker.day.date(), historical)
+                self.assertEqual(picker.streaks.text(), tr(window.language, 'daily_checkin_streaks',
+                                                           current=0, longest=2))
+                picker.calendar.setSelectedDate(new_day)
+                with patch.object(window, '_open_practice') as start:
+                    picker.start_practice()
+                start.assert_called_once_with(daily=DailyChallengeSpec(after_midnight), dialog_parent=picker)
+
+                picker.hide()
+                self.assertFalse(picker.date_limit_timer.isActive())
+                calendar.today.return_value = before_midnight
+                picker.show()
+                self.assertEqual(picker.calendar.selectedDate().toPython(), before_midnight)
+                self.assertEqual(picker.day.date().toPython(), before_midnight)
+                self.assertEqual(picker.calendar.maximumDate().toPython(), before_midnight)
+                self.assertEqual(picker.day.maximumDate().toPython(), before_midnight)
+            finally:
+                delete(picker)
+                window.close()
+
+    def test_practice_calendar_reports_unreadable_streak_history_separately(self):
+        from huarongdao.gui import DailyPracticeCalendarDialog, MainWindow
+        from huarongdao.practice_checkins import PracticeCheckins
+        from shiboken6 import delete
+
+        today = date(2027, 1, 1)
+        with TemporaryDirectory() as directory, patch('huarongdao.gui.date') as calendar:
+            calendar.today.return_value = today
+            folder = Path(directory)
+            window = MainWindow()
+            window.enable_progress(folder)
+            records = PracticeCheckins(folder)
+            records.mark(today)
+            history = folder / 'practice-checkins-v1-2026-12.json'
+            history.write_bytes(b'invalid')
+            picker = DailyPracticeCalendarDialog(window)
+            try:
+                self.assertIn(tr(window.language, 'daily_checkin_summary', count=1, days=31),
+                              picker.summary.text())
+                self.assertEqual(picker.streaks.text(), tr(window.language, 'daily_checkin_streak_read_error'))
+                self.assertEqual(history.read_bytes(), b'invalid')
+            finally:
+                delete(picker)
+                window.close()
+
     def test_practice_calendar_marks_today_once_and_keeps_challenge_scores_separate(self):
         from PySide6.QtCore import QDate
         from huarongdao.challenge import DailyChallengeSpec
@@ -386,6 +463,8 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                 picker = DailyPracticeCalendarDialog(window)
                 try:
                     self.assertEqual(picker.calendar.checked_dates, set())
+                    self.assertEqual(picker.streaks.text(), tr(window.language, 'daily_checkin_streaks',
+                                                               current=0, longest=0))
 
                     def play(practice):
                         self.assertIsInstance(practice, PracticePuzzleDialog)
@@ -401,8 +480,12 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                     self.assertEqual(picker.calendar.checked_dates, {qt_today})
                     self.assertIn(tr(window.language, 'daily_checkin_summary', count=1, days=29),
                                   picker.summary.text())
+                    self.assertEqual(picker.streaks.text(), tr(window.language, 'daily_checkin_streaks',
+                                                               current=1, longest=1))
                     picker.calendar.setCurrentPage(2024, 1)
                     self.assertFalse(picker.calendar.checked_dates)
+                    self.assertEqual(picker.streaks.text(), tr(window.language, 'daily_checkin_streaks',
+                                                               current=1, longest=1))
                     picker.go_today()
                     self.assertEqual(picker.calendar.checked_dates, {qt_today})
                 finally:

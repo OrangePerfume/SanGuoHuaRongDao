@@ -20,49 +20,36 @@ REPOSITORY = 'https://github.com/OrangePerfume/SanGuoHuaRongDao'
 
 def readme(tag: str) -> str:
     source = f'{REPOSITORY}/tree/{tag}'
-    return f'''# 三国华容道 / 三國華容道 / Three Kingdoms Huarong Dao {tag}
+    documents = f'{REPOSITORY}/blob/{tag}'
+    return f'''# 三國華容道 {tag}
 
 Windows 10 / 11 x64
 
-## 简体中文
-解压后双击 `SanGuoHuaRongDao.exe` 即可离线游戏，无需安装 Python 或 Qt。
-右上角可切换语言。保留 LICENSE.txt（包含项目与第三方许可声明）。
-
-## 繁體中文
 解壓縮後雙擊 `SanGuoHuaRongDao.exe` 即可離線遊戲，無須安裝 Python 或 Qt。
-右上角可切換語言。請保留 LICENSE.txt（包含專案與第三方授權聲明）。
+右上角可切換語言。請保留 `LICENSE.txt`，其中包含專案與第三方授權聲明。
 
-## English
-Extract and run `SanGuoHuaRongDao.exe`. No separate Python or Qt installation is required.
-Use the upper-right language button. Retain LICENSE.txt for project and third-party notices.
+## 專案文件
 
-## Documentation / 文件 / 文档
-- [简体中文]({source}/README.md)
-- [繁體中文]({source}/docs/zh-TW/README.md)
-- [English]({source}/docs/en/README.md)
-- [Source / 原始碼 / 源码]({source})
-- [Third-party notices]({source}/THIRD_PARTY_NOTICES.md)
+- [使用說明]({documents}/README.md)
+- [原始碼]({source})
+- [第三方元件與授權聲明]({documents}/THIRD_PARTY_NOTICES.md)
 
-## Qt / LGPL
-This application uses Qt for Python (PySide6). The LGPL allows users to modify
-and relink the covered libraries and run the modified application. The project
-source and build scripts are available at the version link above. To rebuild
-with a compatible modified PySide6/Qt, install those libraries in a Python 3.12
-x64 virtual environment, install PyInstaller and the build requirements, then
-run the PyInstaller command in build.cmd with that environment (without
-reinstalling the original pinned Qt wheels). Source execution with `python main.py`
-is also supported. The publisher must make the corresponding library source
-and any required build information available under the applicable terms.
-Source and licensing enquiries: {REPOSITORY}/issues
+## Qt 與 LGPL
+
+本程式使用 Qt for Python（PySide6）。LGPL 允許使用者修改並重新連結適用的程式庫，再執行修改後的程式。上方原始碼連結提供該版本的原始碼及建置指令碼。
+
+若要使用相容的修改版 PySide6 或 Qt 重新建置，請先將程式庫安裝到 Python 3.12 x64 虛擬環境，再安裝 PyInstaller 及其他建置相依套件。請在同一環境中執行 `build.cmd` 內的 PyInstaller 指令，避免重新安裝原本鎖定版本的 Qt 套件。也可透過 `python main.py` 直接從原始碼執行。
+
+發行者須依適用授權條款提供對應程式庫的原始碼與所需的建置資訊。原始碼與授權問題可透過 [GitHub Issues]({REPOSITORY}/issues) 詢問。
 '''
 
 
 def license_text(tag: str) -> str:
     chunks = [(ROOT / 'LICENSE').read_text(encoding='utf-8'),
-              'Third-party notices / 第三方许可 / 第三方授權',
+              '第三方元件與授權聲明',
               (ROOT / 'THIRD_PARTY_NOTICES.md').read_text(encoding='utf-8'),
-              f'Version source: {REPOSITORY}/tree/{tag}',
-              'Qt/PySide6: LGPLv3/GPLv3 as applicable. The following license texts do not change the project MIT license.']
+              f'版本原始碼 {REPOSITORY}/tree/{tag}',
+              'Qt/PySide6 適用 LGPLv3 或 GPLv3。以下授權文字不影響本專案採用的 MIT 授權。']
     for name in ('GPL-3', 'LGPL-3'):
         chunks.append((ROOT / 'tools' / 'licenses' / (name + '.txt')).read_text(encoding='utf-8'))
     python_license = next((p for p in (Path(sys.base_prefix)/'LICENSE.txt', Path(sys.base_prefix)/'LICENSE') if p.is_file()), None)
@@ -72,7 +59,7 @@ def license_text(tag: str) -> str:
     # Retain installed wheel notices, including licenses nested inside dist-info/licenses.
     for name in ('PySide6', 'PySide6-Essentials', 'PySide6-Addons', 'shiboken6', 'PyInstaller'):
         dist = metadata.distribution(name)
-        chunks.append(f'\n{name} {dist.version} — distribution notices\n')
+        chunks.append(f'\n{name} {dist.version} 授權與散布聲明\n')
         if dist.metadata.get('License'):
             chunks.append(dist.metadata['License'])
         for f in sorted(dist.files or (), key=str):

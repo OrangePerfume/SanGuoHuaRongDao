@@ -4,6 +4,7 @@ from datetime import date
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 
 
@@ -37,6 +38,30 @@ class PracticeCheckins:
                                              for day in days) or len(set(days)) != len(days)):
             raise ValueError('Invalid practice check-in days')
         return frozenset(days)
+
+    def load_days(self, through: date) -> set[date]:
+        """Read existing monthly records up to and including the supplied date."""
+        try:
+            paths = list(self.directory.iterdir())
+        except FileNotFoundError:
+            return set()
+        days = set()
+        last_month = through.replace(day=1)
+        for path in paths:
+            match = re.fullmatch(r'practice-checkins-v1-([0-9]{4}-[0-9]{2})\.json', path.name)
+            if not match:
+                continue
+            try:
+                month = date.fromisoformat(f'{match[1]}-01')
+            except ValueError:
+                continue
+            if month > last_month:
+                continue
+            for day in self.load_month(month.year, month.month):
+                completed = month.replace(day=day)
+                if completed <= through:
+                    days.add(completed)
+        return days
 
     def mark(self, day: date) -> bool:
         days = self.load_month(day.year, day.month)
