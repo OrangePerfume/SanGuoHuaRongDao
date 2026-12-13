@@ -26,7 +26,7 @@ class WindowsPackageTests(unittest.TestCase):
                 self.assertEqual(z.read(NAMES[0]), exe.read_bytes())
                 self.assertIn(b'LGPL', z.read(NAMES[2]))
                 readme = z.read(NAMES[1]).decode('utf-8')
-                self.assertTrue(readme.startswith(f'# 三國華容道 v{__version__}\n'))
+                self.assertEqual(readme.splitlines()[0], f'# 三國華容道 v{__version__}')
                 self.assertIn(f'OrangePerfume/SanGuoHuaRongDao/blob/v{__version__}/README.md', readme)
                 self.assertIsNone(z.testzip())
 
