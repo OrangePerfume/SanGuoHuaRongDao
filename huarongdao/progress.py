@@ -198,11 +198,13 @@ class ProgressStore:
         self.path = Path(path)
         self._last_raw: bytes | None = None
 
-    def load(self, game: GameModel) -> Profile:
+    def load(self, game: GameModel, *, require_file: bool = False) -> Profile:
         try:
             with self.path.open('rb') as stream:
                 raw = stream.read(MAX_BYTES + 1)
         except FileNotFoundError:
+            if require_file:
+                raise
             return Profile()
         if len(raw) > MAX_BYTES:
             raise InvalidProgress('Progress file too large')

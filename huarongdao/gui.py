@@ -16,7 +16,7 @@ from PySide6.QtGui import (
     QAction, QActionGroup, QPainter, QPainterPath, QPen, QPixmap, QShortcut, QDesktopServices, QTextCharFormat,
 )
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
     QMenu, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
     QDialog, QDialogButtonBox, QFormLayout, QSlider, QGridLayout, QProgressBar,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
@@ -43,6 +43,7 @@ from .hint import NextMove, next_move, format_hint
 from .motion import ANIMATION_DURATIONS_MS, MotionTrack
 from .records import RecordStore
 from .progress import InvalidProgress, Profile, ProgressStore
+from .profile_transfer import ARCHIVE_SUFFIX, ImportPreview, active_record_directory, export_profile, import_profile
 from .practice_checkins import PracticeCheckins
 from .puzzles import PUZZLES, Puzzle
 from .theme import board_layout, plaque_geometry, normalize_dimming, normalize_board_opacity
@@ -975,7 +976,8 @@ class MainWindow(QMainWindow):
         writable = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
         if not writable:
             writable = str(Path.home()/'.sanguo_huarongdao')
-        self.record_directory = Path(writable)
+        self._data_directory = Path(writable)
+        self.record_directory = self._data_directory
         self.records = RecordStore.for_puzzle(self.record_directory, self.game.puzzle_id)
         self.best=self.records.load()
         self.settings = QSettings('OrangePerfume', 'SanGuoHuaRongDao')
@@ -2193,8 +2195,11 @@ class MainWindow(QMainWindow):
     def _load_readonly_profile(self) -> None:
         # Never restore the active board or mutate counters for another window.
         try:
-            self.profile = ProgressStore(self.record_directory / 'progress.json').load(GameModel())
-        except (OSError, InvalidProgress):
+            if self._progress_state == 'save_locked':
+                self.record_directory = active_record_directory(self._data_directory)
+            imported = self.record_directory != self._data_directory
+            self.profile = ProgressStore(self.record_directory / 'progress.json').load(GameModel(), require_file=imported)
+        except (OSError, ValueError):
             pass
         self.profile.import_legacy_scores(self.record_directory)
 
@@ -2207,24 +2212,27 @@ class MainWindow(QMainWindow):
         if self._progress_timer is not None:
             raise RuntimeError('Progress storage already initialized')
         if directory is not None:
-            self.record_directory = Path(directory)
-        store = ProgressStore(self.record_directory / 'progress.json')
+            self._data_directory = Path(directory)
+        self.record_directory = self._data_directory
         self._records_writable = False
         self.save_status.show()
         try:
-            self.record_directory.mkdir(parents=True, exist_ok=True)
-            lock = QLockFile(str(self.record_directory / 'progress.lock'))
+            self._data_directory.mkdir(parents=True, exist_ok=True)
+            lock = QLockFile(str(self._data_directory / 'progress.lock'))
             lock.setStaleLockTime(0)
             locked = lock.tryLock(0)
-        except OSError:
+            if locked:
+                self._progress_lock = lock
+            self.record_directory = active_record_directory(self._data_directory)
+        except (OSError, ValueError):
             self._progress_state = 'save_unavailable'
         else:
             if not locked:
                 self._progress_state = 'save_locked'
             else:
-                self._progress_lock = lock
+                store = ProgressStore(self.record_directory / 'progress.json')
                 try:
-                    self.profile = store.load(self.game)
+                    self.profile = store.load(self.game, require_file=self.record_directory != self._data_directory)
                 except InvalidProgress:
                     self._progress_state = 'save_invalid'
                 except OSError:
@@ -2333,6 +2341,80 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, t('save_backup'),
                                     tr(self.language, 'save_backup_done', folder=backup.parent.name))
 
+    def _export_profile(self, parent: QDialog) -> None:
+        if self.progress_store is None or self.challenge is not None or self._challenge_transition:
+            return
+        t = lambda key: tr(self.language, key)
+        filename = f'SanGuoHuaRongDao-{date.today().isoformat()}{ARCHIVE_SUFFIX}'
+        picker = QFileDialog(parent, t('profile_export'), str(Path.home()), t('profile_archive_filter'))
+        picker.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        picker.setDefaultSuffix(ARCHIVE_SUFFIX[1:])
+        picker.selectFile(filename)
+        if picker.exec() != QDialog.DialogCode.Accepted:
+            return
+        destination = Path(picker.selectedFiles()[0])
+        try:
+            export_profile(destination, self.record_directory, self.game, self.profile)
+        except (OSError, ValueError):
+            QMessageBox.warning(parent, t('profile_export'), t('profile_export_error'))
+        else:
+            QMessageBox.information(parent, t('profile_export'), t('profile_export_done'))
+
+    def _import_profile(self, parent: QDialog) -> None:
+        if self._progress_lock is None or self.challenge is not None or self._challenge_transition:
+            return
+        t = lambda key, **kwargs: tr(self.language, key, **kwargs)
+        filename, _ = QFileDialog.getOpenFileName(
+            parent, t('profile_import'), str(Path.home()),
+            ';;'.join((t('profile_archive_filter'), t('profile_legacy_filter'))))
+        if not filename:
+            return
+        source = Path(filename)
+
+        def confirm(preview: ImportPreview) -> bool:
+            details = '\n'.join((
+                t('profile_import_preview_file', filename=source.name),
+                t('profile_import_preview_game', puzzle=t('puzzle_' + preview.puzzle),
+                  steps=preview.steps, time=self._challenge_time(preview.seconds)),
+                t('profile_import_preview_scores', best=preview.best_scores,
+                  challenges=preview.challenges, campaigns=preview.campaigns),
+                t('profile_import_preview_activity', achievements=preview.achievements, checkins=preview.checkins),
+            ))
+            message = details + '\n\n' + t('profile_import_confirm')
+            if not self._confirm_discard(t('profile_import'), message, parent=parent):
+                return False
+            if self.progress_store is None or self._save_progress():
+                return True
+            QMessageBox.warning(parent, t('profile_import'), t('profile_save_before_import_error'))
+            return False
+
+        try:
+            imported = import_profile(source, self._data_directory, confirm=confirm)
+        except (OSError, ValueError):
+            QMessageBox.warning(parent, t('profile_import'), t('profile_import_error'))
+            return
+        if imported is None:
+            return
+        store, profile, game = imported
+        self._cancel_pending_win()
+        self._hide_achievement_notice()
+        self.record_directory = store.path.parent
+        self.progress_store, self.profile, self.game = store, profile, game
+        self.board.game = game
+        self._records_writable = True
+        self._save_failed = False
+        self._last_saved = None
+        self._synced_best = dict(profile.best_scores)
+        self._new_best = False
+        self._progress_state = 'save_restored' if game.paused else 'save_ready'
+        self._load_best()
+        self._reset_board_display()
+        self._refresh_puzzle_labels()
+        self._refresh_save_status()
+        self._refresh_achievements()
+        QMessageBox.information(parent, t('profile_import'), t('profile_import_done'))
+        parent.accept()
+
     def _open_data_folder(self) -> None:
         if (not self.record_directory.is_dir() or not QDesktopServices.openUrl(
                 QUrl.fromLocalFile(str(self.record_directory.resolve())))):
@@ -2423,6 +2505,13 @@ class MainWindow(QMainWindow):
             backup = QPushButton(t('save_backup'), dialog)
             backup.clicked.connect(self._backup_progress)
             buttons.addWidget(backup)
+            export = QPushButton(t('profile_export'), dialog)
+            export.clicked.connect(lambda: self._export_profile(dialog))
+            buttons.addWidget(export)
+        if self._progress_lock is not None:
+            restore = QPushButton(t('profile_import'), dialog)
+            restore.clicked.connect(lambda: self._import_profile(dialog))
+            buttons.addWidget(restore)
         if self._progress_state == 'save_invalid' and self._progress_lock is not None:
             recover = QPushButton(t('save_recover'), dialog)
             def recover_and_close():
@@ -2853,6 +2942,7 @@ class MainWindow(QMainWindow):
         dialog.setStyleSheet(DIALOG_STYLE)
         dialog.setWindowTitle(title)
         dialog.setIcon(QMessageBox.Icon.Question)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
         dialog.setText(message)
         dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         dialog.setDefaultButton(QMessageBox.StandardButton.No)
