@@ -25,6 +25,128 @@ class ProgressGuiTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_import_switches_live_game_and_keeps_root_lock(self):
+        from PySide6.QtWidgets import QDialog
+        from huarongdao.gui import MainWindow
+        from huarongdao.model import GameModel
+        from huarongdao.profile_transfer import export_profile
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            incoming = GameModel(clock=lambda: 10.0)
+            incoming.move(9, -1, 0)
+            archive = root / 'backup.hrdsave'
+            export_profile(archive, root, incoming, Profile())
+            first, second = MainWindow(), MainWindow()
+            dialog = QDialog(first)
+            try:
+                first.enable_progress(root)
+                first._make_move(8, 1, 0, 1)
+                with patch('huarongdao.gui.QFileDialog.getOpenFileName', return_value=(str(archive), '')), \
+                        patch.object(first, '_confirm_discard', return_value=True) as confirm, \
+                        patch('huarongdao.gui.QMessageBox.information') as notice:
+                    first._import_profile(dialog)
+                preview = confirm.call_args.args[1]
+                self.assertIn(archive.name, preview)
+                self.assertIn(tr(first.language, 'profile_import_preview_game',
+                                 puzzle=tr(first.language, 'puzzle_classic'), steps=1, time='00:00'), preview)
+                notice.assert_called_once()
+                self.assertEqual(first.game.positions, incoming.positions)
+                self.assertTrue(first.game.paused)
+                self.assertIs(first.board.game, first.game)
+                self.assertEqual(first.record_directory, first.progress_store.path.parent)
+                self.assertTrue((root / 'progress.json').is_file())
+                self.assertTrue((root / 'progress.lock').is_file())
+                second.enable_progress(root)
+                self.assertEqual(second._progress_state, 'save_locked')
+                self.assertEqual(second.record_directory, first.record_directory)
+            finally:
+                second.close()
+                first.close()
+            reopened = MainWindow()
+            try:
+                reopened.enable_progress(root)
+                self.assertEqual(reopened.game.positions, incoming.positions)
+                self.assertTrue(reopened.game.paused)
+            finally:
+                reopened.close()
+
+    def test_cancel_import_preview_preserves_current_records(self):
+        from PySide6.QtWidgets import QDialog
+        from huarongdao.gui import MainWindow
+        from huarongdao.model import GameModel
+        from huarongdao.profile_transfer import export_profile
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / 'backup.hrdsave'
+            export_profile(archive, root, GameModel(), Profile())
+            window = MainWindow()
+            dialog = QDialog(window)
+            try:
+                window.enable_progress(root)
+                window._make_move(8, 1, 0, 1)
+                original = (root / 'progress.json').read_bytes()
+                before = set(root.iterdir())
+                with patch('huarongdao.gui.QFileDialog.getOpenFileName', return_value=(str(archive), '')), \
+                        patch.object(window, '_confirm_discard', return_value=False) as confirm, \
+                        patch.object(window, '_save_progress') as save:
+                    window._import_profile(dialog)
+                confirm.assert_called_once()
+                save.assert_not_called()
+                self.assertEqual(set(root.iterdir()), before)
+                self.assertEqual((root / 'progress.json').read_bytes(), original)
+                self.assertEqual(window.game.steps, 1)
+            finally:
+                window.close()
+
+    def test_incomplete_imported_profile_preserves_records_and_allows_reimport(self):
+        from datetime import date
+        from PySide6.QtWidgets import QDialog
+        from huarongdao.gui import MainWindow
+        from huarongdao.model import GameModel
+        from huarongdao.practice_checkins import PracticeCheckins
+        from huarongdao.profile_transfer import export_profile, import_profile
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / 'backup.hrdsave'
+            game = GameModel(clock=lambda: 10.0)
+            game.move(9, -1, 0)
+            checkin = date(2026, 12, 18)
+            PracticeCheckins(root).mark(checkin)
+            export_profile(archive, root, game, Profile())
+            store, _, _ = import_profile(archive, root)
+            store.path.unlink()
+            record = store.path.parent / 'practice-checkins-v1-2026-12.json'
+            original = record.read_bytes()
+            marker = (root / 'active-profile').read_bytes()
+
+            window = MainWindow()
+            dialog = QDialog(window)
+            try:
+                window.enable_progress(root)
+                self.assertEqual(window._progress_state, 'save_unavailable')
+                self.assertEqual(window.record_directory, store.path.parent)
+                self.assertIsNone(window.progress_store)
+                window._make_move(8, 1, 0, 1)
+                self.assertFalse(store.path.exists())
+                self.assertEqual(record.read_bytes(), original)
+                self.assertEqual((root / 'active-profile').read_bytes(), marker)
+
+                with patch('huarongdao.gui.QFileDialog.getOpenFileName', return_value=(str(archive), '')), \
+                        patch.object(window, '_confirm_discard', return_value=True), \
+                        patch('huarongdao.gui.QMessageBox.information') as notice:
+                    window._import_profile(dialog)
+                notice.assert_called_once()
+                self.assertEqual(window.game.positions, game.positions)
+                self.assertTrue(window.game.paused)
+                self.assertEqual(PracticeCheckins(window.record_directory).load_month(2026, 12), {18})
+                self.assertFalse(store.path.exists())
+                self.assertEqual(record.read_bytes(), original)
+            finally:
+                window.close()
+
     def test_restart_app_resume_and_switch_puzzle(self):
         from huarongdao.gui import MainWindow
         with TemporaryDirectory() as td:
