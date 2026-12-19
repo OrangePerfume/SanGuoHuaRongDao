@@ -1068,6 +1068,9 @@ class MainWindow(QMainWindow):
         self.practice_code_action = self.puzzle_menu.addAction('')
         self.practice_code_action.triggered.connect(
             lambda: self._open_practice(choose=lambda: self._prompt_practice_code(self)))
+        self.today_practice_action = self.puzzle_menu.addAction('')
+        self.today_practice_action.triggered.connect(
+            lambda: self._open_practice(daily=DailyChallengeSpec(date.today())))
         self.daily_practice_action = self.puzzle_menu.addAction('')
         self.daily_practice_action.triggered.connect(self._open_daily_practice_calendar)
         self.puzzle_button.setMenu(self.puzzle_menu)
@@ -2924,6 +2927,7 @@ class MainWindow(QMainWindow):
         name = t(self.board.title_key or 'puzzle_' + puzzle.id)
         self.random_puzzle_action.setText(t('random_puzzle'))
         self.practice_code_action.setText(t('practice_code_open'))
+        self.today_practice_action.setText(t('daily_practice_open_today'))
         self.daily_practice_action.setText(t('daily_practice_by_date'))
         self.puzzle_button.setToolTip(t('puzzle_select_tooltip', name=name))
         self.puzzle_button.setAccessibleName(t('puzzle_select_tooltip', name=name))
@@ -3253,7 +3257,9 @@ class DailyPracticeCalendarDialog(QDialog):
         except (OSError, ValueError):
             days = frozenset()
             self.read_error = True
-        self.calendar.set_checked_dates({QDate(year, month, day) for day in days})
+        recorded_dates = (QDate(year, month, day) for day in days)
+        current = self.calendar.maximumDate()
+        self.calendar.set_checked_dates({day for day in recorded_dates if day <= current})
         self.update_summary()
 
     def update_summary(self) -> None:
@@ -3281,6 +3287,7 @@ class DailyPracticeCalendarDialog(QDialog):
         if current != self.calendar.maximumDate():
             self.day.setMaximumDate(current)
             self.calendar.setMaximumDate(current)
+            self.reload_month()
             self.reload_streaks(today)
         return current
 
@@ -3355,6 +3362,11 @@ class PracticePuzzleDialog(QDialog):
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         wrap_to_available_width(self.status)
         layout.addWidget(self.status)
+        self.retry_checkin_button = QPushButton(self.t('save_retry'), self)
+        self.retry_checkin_button.setAutoDefault(False)
+        self.retry_checkin_button.clicked.connect(self._retry_checkin)
+        self.retry_checkin_button.hide()
+        layout.addWidget(self.retry_checkin_button, alignment=Qt.AlignmentFlag.AlignHCenter)
         self.board = BoardWidget(self.game, self)
         self.board.title_key = title_key
         self.board.set_language(owner.language)
@@ -3465,9 +3477,19 @@ class PracticePuzzleDialog(QDialog):
         else:
             self._checkin_status = 'daily_checkin_complete'
 
+    def _retry_checkin(self) -> None:
+        if self.daily is None or not self.game.finished or self._checkin_status != 'daily_checkin_write_error':
+            return
+        if self.daily.day == date.today():
+            self._record_checkin(self.daily.day)
+        else:
+            self._checkin_status = 'daily_checkin_retry_expired'
+        self.refresh()
+
     def undo(self) -> None:
         before = self.game.positions
         if self.game.undo():
+            self._checkin_status = None
             self._clear_hint()
             self.board.clear_selection()
             self.board.animate_group({i: position for i, position in enumerate(before)
@@ -3501,6 +3523,7 @@ class PracticePuzzleDialog(QDialog):
             if self._checkin_status is not None:
                 parts.append(self.t(self._checkin_status))
         self.status.setText(' · '.join(parts))
+        self.retry_checkin_button.setVisible(self.game.finished and self._checkin_status == 'daily_checkin_write_error')
         self.undo_button.setEnabled(bool(self.game.history))
         self.restart_button.setEnabled(bool(self.game.steps))
         self.hint_button.setEnabled(not self.game.finished and not self.board._motion.starts)

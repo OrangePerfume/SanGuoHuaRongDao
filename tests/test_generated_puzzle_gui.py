@@ -262,6 +262,94 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
             self.app.clipboard().clear()
             window.close()
 
+    def test_today_practice_menu_records_checkin_and_restores_classic(self):
+        from huarongdao.challenge import DailyChallengeSpec
+        from huarongdao.gui import MainWindow, PracticePuzzleDialog
+        from huarongdao.practice_checkins import PracticeCheckins
+
+        today = date(2024, 2, 29)
+        spec = DailyChallengeSpec(today)
+        with TemporaryDirectory() as directory, patch('huarongdao.gui.date') as calendar:
+            folder = Path(directory)
+            calendar.today.return_value = today - timedelta(days=1)
+            window = MainWindow()
+            try:
+                window.enable_progress(folder)
+                window._make_move(8, 1, 0, 1)
+                self.assertTrue(window.game.running)
+                classic = window.game
+                positions = classic.positions
+                calendar.today.return_value = today
+
+                def play(dialog):
+                    self.assertIsInstance(dialog, PracticePuzzleDialog)
+                    self.assertEqual(dialog.daily, spec)
+                    self.assertEqual(dialog.game.layout, spec.layout)
+                    self.assertTrue(classic.paused)
+                    for move in shortest_path(spec.layout.positions):
+                        index = index_for_solver_move(dialog.game.positions, move)
+                        dialog.move((index,), move.target % BOARD_W - move.source % BOARD_W,
+                                    move.target // BOARD_W - move.source // BOARD_W, 1)
+                    self.assertTrue(dialog.game.finished)
+                    dialog.reject()
+                    return dialog.result()
+
+                with patch.object(window, '_exec_preferences_dialog', side_effect=play) as opened:
+                    window.today_practice_action.trigger()
+                self.assertEqual(opened.call_count, 1)
+                self.assertEqual(PracticeCheckins(folder).load_month(2024, 2), {29})
+                self.assertFalse(ChallengeRecords(folder, spec).path.exists())
+                self.assertIs(window.game, classic)
+                self.assertTrue(classic.running)
+                self.assertEqual(classic.positions, positions)
+                self.assertEqual(classic.steps, 1)
+            finally:
+                window.close()
+
+    def test_daily_practice_can_retry_checkin_after_write_failure(self):
+        from huarongdao.challenge import DailyChallengeSpec
+        from huarongdao.gui import MainWindow, PracticePuzzleDialog
+        from huarongdao.practice_checkins import PracticeCheckins
+        from shiboken6 import delete
+
+        today = date(2024, 2, 29)
+        spec = DailyChallengeSpec(today)
+        for retry_day in (today, today + timedelta(days=1)):
+            with self.subTest(retry_day=retry_day), TemporaryDirectory() as directory:
+                folder = Path(directory)
+                window = MainWindow()
+                window.enable_progress(folder)
+                checkins = PracticeCheckins(folder)
+                checkins.mark(today - timedelta(days=1))
+                record = folder / 'practice-checkins-v1-2024-02.json'
+                original = record.read_bytes()
+                dialog = PracticePuzzleDialog(window, daily=spec)
+                try:
+                    with patch('huarongdao.gui.date') as calendar:
+                        calendar.today.return_value = today
+                        with patch('huarongdao.practice_checkins.os.replace', side_effect=OSError):
+                            for move in shortest_path(spec.layout.positions):
+                                index = index_for_solver_move(dialog.game.positions, move)
+                                dialog.move((index,), move.target % BOARD_W - move.source % BOARD_W,
+                                            move.target // BOARD_W - move.source // BOARD_W, 1)
+                        self.assertTrue(dialog.game.finished)
+                        self.assertEqual(record.read_bytes(), original)
+                        self.assertFalse(dialog.retry_checkin_button.isHidden())
+                        calendar.today.return_value = retry_day
+                        dialog.retry_checkin_button.click()
+                        self.assertTrue(dialog.retry_checkin_button.isHidden())
+                        if retry_day == today:
+                            self.assertEqual(checkins.load_month(2024, 2), {28, 29})
+                            status = 'daily_checkin_complete'
+                        else:
+                            self.assertEqual(record.read_bytes(), original)
+                            status = 'daily_checkin_retry_expired'
+                        self.assertIn(tr(window.language, status), dialog.status.text())
+                        self.assertFalse(ChallengeRecords(folder, spec).path.exists())
+                finally:
+                    delete(dialog)
+                    window.close()
+
     def test_daily_practice_by_date_shares_an_unplayed_layout_without_saving_a_result(self):
         from PySide6.QtCore import QDate
         from PySide6.QtWidgets import QPushButton
@@ -385,6 +473,40 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                 self.assertEqual(picker.day.date().toPython(), before_midnight)
                 self.assertEqual(picker.calendar.maximumDate().toPython(), before_midnight)
                 self.assertEqual(picker.day.maximumDate().toPython(), before_midnight)
+            finally:
+                delete(picker)
+                window.close()
+
+    def test_practice_calendar_recounts_month_when_local_date_moves(self):
+        from PySide6.QtCore import QDate
+        from huarongdao.gui import DailyPracticeCalendarDialog, MainWindow
+        from huarongdao.practice_checkins import PracticeCheckins
+        from shiboken6 import delete
+
+        with TemporaryDirectory() as directory, patch('huarongdao.gui.date') as clock:
+            clock.today.return_value = date(2027, 1, 3)
+            folder = Path(directory)
+            window = MainWindow()
+            window.enable_progress(folder)
+            records = PracticeCheckins(folder)
+            for day in (1, 2, 3):
+                records.mark(date(2027, 1, day))
+            record = folder / 'practice-checkins-v1-2027-01.json'
+            saved = record.read_bytes()
+            picker = DailyPracticeCalendarDialog(window)
+            try:
+                picker.show()
+                for day in (3, 1, 2, 3):
+                    with self.subTest(day=day):
+                        clock.today.return_value = date(2027, 1, day)
+                        picker.date_limit_timer.timeout.emit()
+                        self.assertEqual(picker.calendar.checked_dates,
+                                         {QDate(2027, 1, item) for item in range(1, day + 1)})
+                        self.assertIn(tr(window.language, 'daily_checkin_summary', count=day, days=31),
+                                      picker.summary.text())
+                        self.assertEqual(picker.streaks.text(),
+                                         tr(window.language, 'daily_checkin_streaks', current=day, longest=day))
+                        self.assertEqual(record.read_bytes(), saved)
             finally:
                 delete(picker)
                 window.close()

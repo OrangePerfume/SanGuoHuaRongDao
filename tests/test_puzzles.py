@@ -149,9 +149,11 @@ class PuzzleGuiTests(unittest.TestCase):
                     self.assertTrue(win.puzzle_actions['encirclement'].isChecked())
                     actions = [action for action in win.puzzle_menu.actions() if not action.isSeparator()]
                     self.assertEqual(actions, [*win.puzzle_actions.values(), win.random_puzzle_action,
-                                               win.practice_code_action, win.daily_practice_action])
+                                               win.practice_code_action, win.today_practice_action,
+                                               win.daily_practice_action])
                     self.assertEqual(set(win.puzzle_actions), set(PUZZLES))
                     self.assertEqual(win.random_puzzle_action.text(), tr(language, 'random_puzzle'))
+                    self.assertEqual(win.today_practice_action.text(), tr(language, 'daily_practice_open_today'))
                     self.assertTrue(win.puzzle_button.isVisible())
                     self.assertEqual(win.puzzle_button.toolTip(), tr(language, 'puzzle_select_tooltip', name=tr(language, 'puzzle_encirclement')))
                     self.assertEqual(sum(action.isChecked() for action in win.puzzle_actions.values()), 1)
