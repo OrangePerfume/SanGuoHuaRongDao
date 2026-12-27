@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 
@@ -24,6 +25,19 @@ COUNTERS = (*LEGACY_COUNTERS, 'completed_seconds')
 
 class InvalidProgress(ValueError):
     """An unreadable or unsupported progress file; preserve it for recovery."""
+
+
+class ProgressConflict(OSError):
+    """Another program changed the live save after it was opened."""
+
+
+def _same_contents(original: Path, backup: Path) -> bool:
+    # An invalid save can be larger than MAX_BYTES. Compare it in bounded blocks.
+    with original.open('rb') as source, backup.open('rb') as target:
+        while block := source.read(64 * 1024):
+            if block != target.read(len(block)):
+                return False
+        return not target.read(1)
 
 
 def _counter(value: object) -> int:
@@ -66,10 +80,16 @@ def _transition_cost(before: tuple[int, ...], after: tuple[int, ...]) -> int:
 
 
 def snapshot(game: GameModel) -> dict:
+    # As with cumulative statistics, resuming at a format limit must not
+    # produce a record that the next launch will reject.
+    elapsed = game.elapsed
+    if not math.isfinite(elapsed) or elapsed < 0:
+        raise InvalidProgress('Invalid elapsed time')
     return {'puzzle': game.puzzle_id, 'positions': list(game.positions),
             'history': [list(p) for p in game.history], 'costs': list(game.history_costs),
-            'steps': game.steps, 'elapsed': game.elapsed, 'undo_count': game.undo_count,
-            'hint_count': game.hint_count, 'completion_recorded': game.completion_recorded}
+            'steps': game.steps, 'elapsed': min(elapsed, MAX_ELAPSED),
+            'undo_count': min(game.undo_count, MAX_COUNTER), 'hint_count': min(game.hint_count, MAX_COUNTER),
+            'completion_recorded': game.completion_recorded}
 
 
 def restore_snapshot(game: GameModel, data: object) -> None:
@@ -158,11 +178,16 @@ class Profile:
         self.best_scores[puzzle] = {'steps': steps, 'seconds': seconds}
         return True
 
-    def import_legacy_scores(self, directory: Path) -> None:
-        for puzzle in PUZZLES:
-            score = RecordStore.for_puzzle(directory, puzzle).load()
-            if score:
-                self.remember_best(puzzle, **score)
+    @staticmethod
+    def read_legacy_scores(directory: Path) -> dict[str, dict[str, int]]:
+        return {puzzle: score for puzzle in PUZZLES
+                if (score := RecordStore.for_puzzle(directory, puzzle).load())}
+
+    def import_legacy_scores(self, directory: Path) -> dict[str, dict[str, int]]:
+        scores = self.read_legacy_scores(directory)
+        for puzzle, score in scores.items():
+            self.remember_best(puzzle, **score)
+        return scores
 
     def sync_legacy_scores(self, directory: Path) -> None:
         # The versioned progress file is authoritative after its atomic commit.
@@ -197,6 +222,7 @@ class ProgressStore:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._last_raw: bytes | None = None
+        self._expect_missing = False
 
     def load(self, game: GameModel, *, require_file: bool = False) -> Profile:
         try:
@@ -205,6 +231,8 @@ class ProgressStore:
         except FileNotFoundError:
             if require_file:
                 raise
+            self._last_raw = None
+            self._expect_missing = True
             return Profile()
         if len(raw) > MAX_BYTES:
             raise InvalidProgress('Progress file too large')
@@ -215,9 +243,31 @@ class ProgressStore:
             profile = Profile.from_data(data.get('stats'), data.get('best_scores'), data.get('fastest_seconds'))
             restore_snapshot(game, data.get('active'))
             self._last_raw = raw
+            self._expect_missing = False
             return profile
         except (ValueError, TypeError, RecursionError, OverflowError) as exc:
             raise InvalidProgress('Invalid progress file') from exc
+
+    def matches_loaded_file(self) -> bool:
+        """Check that the player is still selecting the exact snapshot they saw."""
+        if self._last_raw is None:
+            return False
+        with self.path.open('rb') as stream:
+            return stream.read(MAX_BYTES + 1) == self._last_raw
+
+    def _check_before_save(self) -> None:
+        # A moved file can be recreated. Never overwrite a different file left in its place.
+        if self._last_raw is None and not self._expect_missing:
+            return
+        if self.path.is_symlink() or (self.path.is_file() and not self.matches_loaded_file()):
+            raise ProgressConflict('The save has changed on disk')
+
+    def verify_saved_snapshot(self) -> None:
+        """Read back a staged snapshot before publishing it as a backup or replacement."""
+        check = ProgressStore(self.path)
+        check.load(GameModel(), require_file=True)
+        if check._last_raw != self._last_raw:
+            raise OSError('The staged snapshot differs from the saved game')
 
     def backup(self, game: GameModel, profile: Profile) -> Path:
         """Write a self-contained, uniquely named snapshot without replacing the live save."""
@@ -226,24 +276,64 @@ class ProgressStore:
         backup = ProgressStore(directory / self.path.name)
         try:
             backup.save(game, profile)
+            backup.verify_saved_snapshot()
         except (OSError, ValueError):
-            directory.rmdir()
+            shutil.rmtree(directory, ignore_errors=True)
             raise
         return backup.path
 
-    def archive_invalid(self) -> Path:
-        """Move the original bytes to a unique sibling directory, never overwrite a backup.
+    def invalid_version(self) -> tuple[int, ...]:
+        """Only offer a reset for a regular file which is still unreadable as a save."""
+        def version():
+            if self.path.is_symlink() or not self.path.is_file():
+                raise ProgressConflict('The invalid save is missing or redirected')
+            info = self.path.stat()
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
-        The caller must hold the write lock and obtain explicit confirmation.
+        before = version()
+        try:
+            ProgressStore(self.path).load(GameModel(), require_file=True)
+        except InvalidProgress:
+            if before == version():
+                return before
+        raise ProgressConflict('The save has changed or is now readable')
+
+    def archive_invalid(self, *, expected: tuple[int, ...] | None = None,
+                        restart: Profile | None = None) -> Path:
+        """Under the write lock, archive only the invalid file the player confirmed.
+
+        For a restart, prepare both files first. A failed write must leave the
+        live path in place, particularly for imported records that require it.
         """
+        version = self.invalid_version()
+        if expected is not None and expected != version:
+            raise ProgressConflict('The invalid save changed during confirmation')
         directory = Path(tempfile.mkdtemp(prefix='progress-recovery-', dir=self.path.parent))
         backup = directory / self.path.name
         try:
-            os.replace(self.path, backup)
-        except OSError:
-            directory.rmdir()
+            if restart is None:
+                os.replace(self.path, backup)
+                self._last_raw = None
+                self._expect_missing = True
+            else:
+                replacement = ProgressStore(directory / 'restart.tmp')
+                replacement.save(GameModel(), restart)
+                with self.path.open('rb') as source, backup.open('xb') as target:
+                    shutil.copyfileobj(source, target)
+                    target.flush()
+                    os.fsync(target.fileno())
+                copied = _same_contents(self.path, backup)
+                replacement.verify_saved_snapshot()
+                if version != self.invalid_version():
+                    raise ProgressConflict('The invalid save changed while being backed up')
+                if not copied:
+                    raise OSError('Recovery copy does not match the original')
+                os.replace(replacement.path, self.path)
+                self._last_raw = replacement._last_raw
+                self._expect_missing = False
+        except (OSError, ValueError):
+            shutil.rmtree(directory, ignore_errors=True)
             raise
-        self._last_raw = None
         return backup
 
     def save(self, game: GameModel, profile: Profile) -> bool:
@@ -255,6 +345,7 @@ class ProgressStore:
         if len(raw) > MAX_BYTES:
             raise InvalidProgress('Progress file too large')
         if raw == self._last_raw and self.path.is_file():
+            self._check_before_save()
             return False
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = None
@@ -265,8 +356,10 @@ class ProgressStore:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
+            self._check_before_save()
             os.replace(tmp, self.path)
             self._last_raw = raw
+            self._expect_missing = False
             return True
         finally:
             if tmp is not None:
