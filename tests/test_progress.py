@@ -9,8 +9,8 @@ from unittest.mock import patch
 from huarongdao.core import START, shortest_path, index_for_solver_move
 from huarongdao.hint import next_move
 from huarongdao.model import GameModel
-from huarongdao.progress import (MAX_BYTES, InvalidProgress, Profile, ProgressStore,
-                                 snapshot, restore_snapshot)
+from huarongdao.progress import (MAX_BYTES, MAX_COUNTER, MAX_ELAPSED, InvalidProgress, Profile,
+                                 ProgressConflict, ProgressStore, snapshot, restore_snapshot)
 from huarongdao.records import RecordStore
 
 
@@ -212,6 +212,46 @@ class ProgressTests(unittest.TestCase):
             with patch('huarongdao.records.os.replace', side_effect=AssertionError('unneeded write')):
                 restored.sync_legacy_scores(root)
 
+    def test_external_replacement_survives_autosave_and_retry(self):
+        with TemporaryDirectory() as td:
+            path = Path(td) / 'progress.json'
+            store = ProgressStore(path)
+            game, profile = GameModel(), Profile()
+            store.save(game, profile)
+            original = path.read_bytes()
+            other = GameModel()
+            other.select_puzzle('first_arrival')
+            ProgressStore(path).save(other, Profile())
+            replacement = path.read_bytes()
+            with self.assertRaises(ProgressConflict):
+                store.save(game, profile)
+            game.move(8, 1, 0)
+            with self.assertRaises(ProgressConflict):
+                store.save(game, profile)
+            self.assertEqual(path.read_bytes(), replacement)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            path.write_bytes(original)
+            self.assertTrue(store.save(game, profile))
+            restored = GameModel()
+            ProgressStore(path).load(restored)
+            self.assertEqual(restored.positions, game.positions)
+
+    def test_first_save_respects_a_new_file_and_can_recreate_a_moved_save(self):
+        with TemporaryDirectory() as td:
+            path = Path(td) / 'progress.json'
+            store = ProgressStore(path)
+            game = GameModel()
+            profile = store.load(game)
+            path.write_bytes(b'external')
+            with self.assertRaises(ProgressConflict):
+                store.save(game, profile)
+            self.assertEqual(path.read_bytes(), b'external')
+            path.unlink()
+            store.save(game, profile)
+            moved = path.rename(path.with_name('moved.json'))
+            self.assertTrue(store.save(game, profile))
+            self.assertEqual(path.read_bytes(), moved.read_bytes())
+
     def test_identical_snapshot_skips_disk_write_and_manual_backup_is_independent(self):
         with TemporaryDirectory() as td:
             root = Path(td)
@@ -231,6 +271,55 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(restored.positions, game.positions)
             self.assertEqual(store.path.read_bytes(), original)
 
+    def test_resume_at_storage_limits_remains_readable_after_more_play(self):
+        with TemporaryDirectory() as td:
+            clock = Clock()
+            store = ProgressStore(Path(td) / 'progress.json')
+            game = GameModel(clock=clock)
+            game.move(8, 1, 0, 2)
+            game.undo_count = game.hint_count = MAX_COUNTER
+            clock.now += MAX_ELAPSED
+            store.save(game, Profile())
+            resumed = GameModel(clock=clock)
+            profile = store.load(resumed, require_file=True)
+            self.assertEqual(resumed.elapsed, MAX_ELAPSED)
+            resumed.toggle_pause()
+            clock.now += 1
+            self.assertTrue(resumed.undo())
+            resumed.hint_count += 1
+            self.assertTrue(store.save(resumed, profile))
+            for path in (store.path, store.backup(resumed, profile)):
+                restored = GameModel()
+                ProgressStore(path).load(restored, require_file=True)
+                self.assertEqual(restored.positions, resumed.positions)
+                self.assertEqual(restored.steps, 1)
+                self.assertEqual(restored.elapsed, MAX_ELAPSED)
+                self.assertEqual(restored.undo_count, MAX_COUNTER)
+                self.assertEqual(restored.hint_count, MAX_COUNTER)
+
+    def test_manual_backup_rejects_unrestorable_or_substituted_snapshot_and_cleans_up(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            store = ProgressStore(root / 'progress.json')
+            game, profile = GameModel(), Profile()
+            store.save(game, profile)
+            original = store.path.read_bytes()
+            game.steps = 1  # No corresponding move history.
+            with self.assertRaises(InvalidProgress):
+                store.backup(game, profile)
+            game.reset()
+            game.move(8, 1, 0)
+            save = ProgressStore.save
+
+            def replace_backup(backup, *args):
+                save(backup, *args)
+                backup.path.write_bytes(original)  # A valid but different game.
+
+            with patch.object(ProgressStore, 'save', replace_backup), self.assertRaises(OSError):
+                store.backup(game, profile)
+            self.assertEqual(store.path.read_bytes(), original)
+            self.assertEqual(list(root.iterdir()), [store.path])
+
     def test_archive_invalid_preserves_bytes_and_failed_archive_leaves_original(self):
         with TemporaryDirectory() as td:
             root = Path(td)
@@ -246,6 +335,97 @@ class ProgressTests(unittest.TestCase):
             self.assertFalse(store.path.exists())
             store.save(GameModel(), Profile())
             self.assertEqual(archived.read_bytes(), b'{bad')
+
+    def test_recovery_refuses_readable_or_replaced_save(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            store = ProgressStore(root / 'progress.json')
+            store.path.write_bytes(b'broken')
+            confirmed = store.invalid_version()
+            store.path.write_bytes(b'different broken file')
+            with self.assertRaises(ProgressConflict):
+                store.archive_invalid(expected=confirmed, restart=Profile())
+            self.assertEqual(store.path.read_bytes(), b'different broken file')
+            game = GameModel()
+            game.move(8, 1, 0)
+            ProgressStore(store.path).save(game, Profile())
+            restored = store.path.read_bytes()
+            with self.assertRaises(ProgressConflict):
+                store.archive_invalid()
+            self.assertEqual(store.path.read_bytes(), restored)
+            self.assertEqual(list(root.iterdir()), [store.path])
+
+    def test_recovery_failure_during_staging_backup_or_publish_preserves_live_path(self):
+        import os
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            store = ProgressStore(root / 'progress.json')
+            store.path.write_bytes(b'unreadable')
+            confirmed = store.invalid_version()
+            replace = os.replace
+
+            def fail_publish(source, target):
+                if Path(target) == store.path:
+                    raise OSError('read-only destination')
+                replace(source, target)
+
+            for failure in (
+                patch.object(ProgressStore, 'save', side_effect=OSError('cannot stage')),
+                patch('huarongdao.progress.shutil.copyfileobj', side_effect=OSError('disk full')),
+                patch('huarongdao.progress.shutil.copyfileobj', return_value=None),
+                patch('huarongdao.progress.os.replace', side_effect=fail_publish),
+            ):
+                with failure, self.assertRaises(OSError):
+                    store.archive_invalid(expected=confirmed, restart=Profile())
+                self.assertEqual(store.path.read_bytes(), b'unreadable')
+                self.assertEqual(list(root.iterdir()), [store.path])
+            profile = Profile()
+            profile.remember_best('classic', 116, 83)
+            archive = store.archive_invalid(expected=confirmed, restart=profile)
+            self.assertEqual(archive.read_bytes(), b'unreadable')
+            self.assertEqual(ProgressStore(store.path).load(GameModel()), profile)
+            self.assertFalse(store.save(GameModel(), profile))
+
+    def test_recovery_requires_an_exact_copy_even_for_oversized_originals(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            store = ProgressStore(root / 'progress.json')
+            original = b'x' * MAX_BYTES + b'!'
+            store.path.write_bytes(original)
+
+            def damage_tail(source, target):
+                data = source.read()
+                target.write(data[:-1] + b'?')
+
+            with patch('huarongdao.progress.shutil.copyfileobj', side_effect=damage_tail):
+                with self.assertRaises(OSError):
+                    store.archive_invalid(restart=Profile())
+            self.assertEqual(store.path.read_bytes(), original)
+            self.assertEqual(list(root.iterdir()), [store.path])
+            backup = store.archive_invalid(restart=Profile())
+            self.assertEqual(backup.read_bytes(), original)
+            self.assertEqual(store.load(GameModel(), require_file=True), Profile())
+
+    def test_repair_during_backup_does_not_get_overwritten(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            store = ProgressStore(root / 'progress.json')
+            store.path.write_bytes(b'invalid')
+            game = GameModel()
+            game.move(8, 1, 0)
+            other = ProgressStore(root / 'other.json')
+            other.save(game, Profile())
+            repaired = other.path.read_bytes()
+
+            def replace_during_copy(source, target):
+                target.write(source.read())
+                store.path.write_bytes(repaired)
+
+            with patch('huarongdao.progress.shutil.copyfileobj', side_effect=replace_during_copy):
+                with self.assertRaises(ProgressConflict):
+                    store.archive_invalid(restart=Profile())
+            self.assertEqual(store.path.read_bytes(), repaired)
+            self.assertFalse(list(root.glob('progress-recovery-*')))
 
     def test_extended_profile_rejects_invalid_scores_and_time(self):
         profile = Profile()

@@ -3,7 +3,6 @@ from pathlib import Path
 import importlib.util
 import unittest
 from unittest.mock import patch
-from PIL import Image
 from huarongdao.theme import board_layout, plaque_geometry, normalize_dimming, normalize_board_opacity
 from huarongdao.i18n import LANGUAGES, tr, selected_names
 
@@ -19,11 +18,19 @@ class ThemeTests(unittest.TestCase):
             self.assertTrue(tr(language, 'board_opacity_help'))
 
     def test_scene_resource_is_valid_and_independent(self):
-        with Image.open(ROOT / 'huarongdao/assets/red_cliffs.jpg') as image:
-            self.assertGreaterEqual(image.width, 1200)
-            self.assertGreaterEqual(image.height, 800)
-            self.assertEqual(image.format, 'JPEG')
-            image.verify()
+        from PySide6.QtGui import QImageReader
+
+        path = ROOT / 'huarongdao/assets/red_cliffs.jpg'
+        with path.open('rb') as source:
+            source.seek(-2, 2)
+            self.assertEqual(source.read(), b'\xff\xd9', 'Missing JPEG end marker')
+        reader = QImageReader(str(path))
+        reader.setDecideFormatFromContent(True)
+        self.assertEqual(bytes(reader.format()), b'jpeg')
+        image = reader.read()
+        self.assertFalse(image.isNull(), reader.errorString())
+        self.assertGreaterEqual(image.width(), 1200)
+        self.assertGreaterEqual(image.height(), 800)
 
     def test_board_plaque_never_overlaps_or_leaves_play_area(self):
         for locale, _ in LANGUAGES:

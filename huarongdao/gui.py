@@ -5,6 +5,7 @@ import math
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import date, datetime
+from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -42,8 +43,13 @@ from .generated_puzzles import difficulty_for_steps, practice_code, puzzle_from_
 from .hint import NextMove, next_move, format_hint
 from .motion import ANIMATION_DURATIONS_MS, MotionTrack
 from .records import RecordStore
-from .progress import InvalidProgress, Profile, ProgressStore
-from .profile_transfer import ARCHIVE_SUFFIX, ImportPreview, active_record_directory, export_profile, import_profile
+from .progress import InvalidProgress, Profile, ProgressConflict, ProgressStore
+from .profile_transfer import (
+    ARCHIVE_SUFFIX, MAX_LABEL_LENGTH, ImportPreview, active_record_directory,
+    export_profile, has_local_profiles, import_profile, local_profiles, normalize_profile_label,
+    preview_local_profile, profile_label, rename_profile, save_profile_copy,
+)
+from .profile_switch import ProfileSwitchDialog
 from .practice_checkins import PracticeCheckins
 from .puzzles import PUZZLES, Puzzle
 from .theme import board_layout, plaque_geometry, normalize_dimming, normalize_board_opacity
@@ -444,6 +450,28 @@ class BoardWidget(QWidget):
                     painter.drawLine(QPointF(cx,cy), QPointF(cx+sx*5,cy))
                     painter.drawLine(QPointF(cx,cy), QPointF(cx,cy+sy*5))
         painter.restore()
+
+    def position_thumbnail(self, positions: tuple[int, ...]) -> QPixmap:
+        """Render only the saved positions, independent of selection, motion and pause overlays."""
+        unit, border = 96, 12
+        width, height = BOARD_W * unit, BOARD_H * unit
+        image = QPixmap(width + border * 2, height + border * 2)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.setBrush(c('#492916'))
+            painter.setPen(QPen(c('#C79656'), 3))
+            painter.drawRoundedRect(QRectF(image.rect()).adjusted(2, 2, -2, -2), 13, 13)
+            image_fill(painter, self._board, QRectF(border, border, width, height))
+            for i in range(len(PIECES)):
+                self._draw_piece(painter, i, self._piece_rect(i, positions, (border, border, unit)))
+            painter.fillRect(border + unit, border + height, 2 * unit, border - 2, c('#EBC37C'))
+        finally:
+            painter.end()
+        image.setDevicePixelRatio(2)
+        return image
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -942,6 +970,8 @@ def toolbar_button(kind: str, parent: QWidget) -> QPushButton:
 
 
 class MainWindow(QMainWindow):
+    _save_status_changed = Signal()
+
     def __init__(self):
         super().__init__()
         self.setStyleSheet(DIALOG_STYLE)
@@ -969,6 +999,7 @@ class MainWindow(QMainWindow):
         self._records_writable = True
         self._last_saved = None
         self._save_failed = False
+        self._pending_classic_achievements = False
         self._synced_best = {}
         self._new_best = False
         self._hint_snapshot: tuple[int, ...] | None = None
@@ -1696,15 +1727,11 @@ class MainWindow(QMainWindow):
                 self.game.toggle_pause()
             # Never leave a writable classic game without a successful save
             # unless the player explicitly chooses to proceed without saving.
-            while self.progress_store is not None and not self._save_progress():
-                choice = self._ask_save_failure(for_challenge=True)
-                if choice == 'discard':
-                    break
-                if choice != 'retry':
-                    if was_running:
-                        self.game.toggle_pause()
-                    self._update_stats()
-                    return False
+            if not self._save_before_leaving(for_challenge=True):
+                if was_running:
+                    self.game.toggle_pause()
+                self._update_stats()
+                return False
             self._classic_game = self.game
             self._classic_new_best = self._new_best
         else:
@@ -2186,14 +2213,17 @@ class MainWindow(QMainWindow):
             detail = tr(self.language, 'save_restore_detail',
                         name=tr(self.language, 'puzzle_' + self.game.puzzle_id),
                         steps=self.game.steps, time=f'{seconds//60:02}:{seconds%60:02}')
+        elif self._progress_state == 'save_conflict':
+            detail = tr(self.language, 'save_conflict_detail')
         elif self._last_saved is not None:
             detail = tr(self.language, 'save_last', time=self._last_saved)
         else:
             detail = ''
         self.save_status.setToolTip(detail)
         self.save_status.setStyleSheet('color:' + ('#963C2D' if self._progress_state in
-            ('save_error', 'save_invalid', 'save_locked', 'save_unavailable') else '#775136') +
+            ('save_error', 'save_conflict', 'save_invalid', 'save_locked', 'save_unavailable') else '#775136') +
             '; background:transparent;')
+        self._save_status_changed.emit()
 
     def _load_readonly_profile(self) -> None:
         # Never restore the active board or mutate counters for another window.
@@ -2203,7 +2233,8 @@ class MainWindow(QMainWindow):
             imported = self.record_directory != self._data_directory
             self.profile = ProgressStore(self.record_directory / 'progress.json').load(GameModel(), require_file=imported)
         except (OSError, ValueError):
-            pass
+            # The writer may have switched to another profile since the last refresh.
+            self.profile = Profile()
         self.profile.import_legacy_scores(self.record_directory)
 
     def _load_best(self) -> None:
@@ -2266,11 +2297,15 @@ class MainWindow(QMainWindow):
         self._refresh_achievements()
 
     def _checkpoint_running_game(self) -> None:
+        if self._progress_state == 'save_conflict':
+            return
         if (self.challenge is None and self.game.running) or self._save_failed:
             self._save_progress()
 
-    def _save_progress(self) -> bool:
+    def _save_progress(self, *, retry_conflict: bool = False) -> bool:
         if self.progress_store is None:
+            return False
+        if self._progress_state == 'save_conflict' and not retry_conflict:
             return False
         try:
             changed = self.progress_store.save(self._classic_game if self.challenge is not None else self.game, self.profile)
@@ -2280,12 +2315,20 @@ class MainWindow(QMainWindow):
             if self._save_failed or self.profile.best_scores != self._synced_best:
                 self.profile.sync_legacy_scores(self.record_directory)
                 self._synced_best = dict(self.profile.best_scores)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
             self._save_failed = True
-            self._progress_state = 'save_error'
+            if isinstance(exc, ProgressConflict) or self._progress_state == 'save_conflict':
+                self._progress_state = 'save_conflict'
+            else:
+                self._progress_state = 'save_error'
         else:
             self._save_failed = False
             self._progress_state = 'save_ready'
+            # A win can precede a failed checkpoint. Unlock only after its
+            # counters and score have been saved, including on a later retry.
+            if self._pending_classic_achievements:
+                self._pending_classic_achievements = False
+                self._refresh_achievements()
         self._refresh_save_status()
         return not self._save_failed
 
@@ -2294,42 +2337,69 @@ class MainWindow(QMainWindow):
             self.profile.add(self.game.puzzle_id, 'moves', cost)
             if self.game.finished:
                 self.profile.record_completion(self.game)
+                self._pending_classic_achievements = True
                 self._new_best = self.profile.remember_best(self.game.puzzle_id, self.game.steps,
                                                             int(self.game.elapsed))
                 self._load_best()
-        saved = self._save_progress()
+        self._save_progress()
         if self.game.finished:
-            if saved:
-                self._refresh_achievements()
             self._refresh_puzzle_labels()
 
+    def _reload_progress(self, parent: QDialog) -> bool:
+        """Retry a failed startup read without switching records or initializing a missing file."""
+        if (self._progress_state not in ('save_invalid', 'save_unavailable')
+                or self._progress_lock is None or self.progress_store is not None
+                or self.challenge is not None or self._challenge_transition):
+            return False
+        t = lambda key, **kwargs: tr(self.language, key, **kwargs)
+        try:
+            directory = active_record_directory(self._data_directory)
+            preview = preview_local_profile(self._data_directory, directory)
+            game = preview.game
+            default = self._default_profile_name(directory)
+            details = '\n'.join((
+                f'{preview.name} · {default}' if preview.name else default,
+                t('profile_import_preview_game', puzzle=t('puzzle_' + game.puzzle_id),
+                  steps=game.steps, time=self._challenge_time(int(game.elapsed))),
+                t('profile_last_saved', time=preview.modified.strftime('%Y-%m-%d %H:%M:%S')),
+            ))
+            if not self._confirm_discard(t('save_reload'), details + '\n\n' + t('save_reload_confirm'), parent=parent):
+                return False
+            if active_record_directory(self._data_directory) != directory:
+                raise ProgressConflict('The active record changed')
+            preview.verify(self._data_directory)
+        except (OSError, ValueError, OverflowError):
+            QMessageBox.warning(parent, t('save_reload'), t('save_reload_error'))
+            return False
+        self._use_profile(preview.store, preview.profile, game)
+        return True
+
     def _recover_progress(self) -> bool:
-        if self._progress_state != 'save_invalid' or self._progress_lock is None:
+        if (self._progress_state != 'save_invalid' or self._progress_lock is None
+                or self.challenge is not None or self._challenge_transition):
             return False
         t = lambda key: tr(self.language, key)
-        if not self._confirm_discard(t('save_recover'), t('save_recover_confirm')):
-            return False
         store = ProgressStore(self.record_directory / 'progress.json')
         try:
-            backup = store.archive_invalid()
-        except OSError:
+            if active_record_directory(self._data_directory) != self.record_directory:
+                raise ProgressConflict('The active record changed')
+            version = store.invalid_version()
+            if not self._confirm_discard(t('save_recover'), t('save_recover_confirm')):
+                return False
+            if active_record_directory(self._data_directory) != self.record_directory:
+                raise ProgressConflict('The active record changed')
+            profile = Profile()
+            profile.import_legacy_scores(self.record_directory)
+            backup = store.archive_invalid(expected=version, restart=profile)
+        except ProgressConflict:
+            QMessageBox.warning(self, t('save_recover'), t('save_recover_changed'))
+            return False
+        except (OSError, ValueError):
             QMessageBox.warning(self, t('save_recover'), t('save_recover_error'))
             return False
-        self._cancel_pending_win()
-        self.game.reset()
-        self._new_best = False
-        self._last_saved = None
-        self.profile = Profile()
-        self.profile.import_legacy_scores(self.record_directory)
-        self.progress_store = store
-        self._records_writable = True
-        self._load_best()
-        self._reset_board_display()
-        self._refresh_puzzle_labels()
-        saved = self._save_progress()
+        self._use_profile(store, profile, GameModel())
         QMessageBox.information(self, t('save_recover'),
-                                tr(self.language, 'save_recover_backup', folder=backup.parent.name) +
-                                ('' if saved else '\n' + t('save_error')))
+                                tr(self.language, 'save_recover_backup', folder=backup.parent.name))
         return True
 
     def _backup_progress(self) -> None:
@@ -2348,7 +2418,8 @@ class MainWindow(QMainWindow):
         if self.progress_store is None or self.challenge is not None or self._challenge_transition:
             return
         t = lambda key: tr(self.language, key)
-        filename = f'SanGuoHuaRongDao-{date.today().isoformat()}{ARCHIVE_SUFFIX}'
+        code = '' if self.record_directory == self._data_directory else '-' + self.record_directory.name[-8:].upper()
+        filename = f'SanGuoHuaRongDao{code}-{datetime.now():%Y%m%d-%H%M%S}{ARCHIVE_SUFFIX}'
         picker = QFileDialog(parent, t('profile_export'), str(Path.home()), t('profile_archive_filter'))
         picker.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
         picker.setDefaultSuffix(ARCHIVE_SUFFIX[1:])
@@ -2398,7 +2469,11 @@ class MainWindow(QMainWindow):
             return
         if imported is None:
             return
-        store, profile, game = imported
+        self._use_profile(*imported)
+        QMessageBox.information(parent, t('profile_import'), t('profile_import_done'))
+        parent.accept()
+
+    def _use_profile(self, store: ProgressStore, profile: Profile, game: GameModel) -> None:
         self._cancel_pending_win()
         self._hide_achievement_notice()
         self.record_directory = store.path.parent
@@ -2406,6 +2481,7 @@ class MainWindow(QMainWindow):
         self.board.game = game
         self._records_writable = True
         self._save_failed = False
+        self._pending_classic_achievements = False
         self._last_saved = None
         self._synced_best = dict(profile.best_scores)
         self._new_best = False
@@ -2415,7 +2491,137 @@ class MainWindow(QMainWindow):
         self._refresh_puzzle_labels()
         self._refresh_save_status()
         self._refresh_achievements()
-        QMessageBox.information(parent, t('profile_import'), t('profile_import_done'))
+
+    def _default_profile_name(self, directory: Path) -> str:
+        if directory == self._data_directory:
+            return tr(self.language, 'profile_original')
+        return tr(self.language, 'profile_imported', code=directory.name[-8:].upper())
+
+    def _rename_profile(self, parent: QDialog, name_label: QLabel) -> None:
+        directory = self.record_directory
+        def commit(name: str) -> None:
+            rename_profile(self._data_directory, directory, name)
+            self._display_profile_name(name_label, directory)
+
+        self._profile_name_dialog(parent, commit, copying=False)
+
+    def _copy_profile(self, parent: QWidget) -> bool:
+        directory = self.record_directory
+        created = None
+
+        def commit(name: str) -> None:
+            nonlocal created
+            # A first launch may have no original file yet. Keep it selectable.
+            if not self._save_failed and not self.progress_store.path.exists():
+                if not self._save_progress():
+                    raise OSError('Could not initialize the original save')
+            created = save_profile_copy(self._data_directory, directory, self.game, self.profile, name)
+
+        self._profile_name_dialog(parent, commit, copying=True)
+        if created is None:
+            return False
+        self._use_profile(*created)
+        return True
+
+    def _profile_name_dialog(self, parent: QWidget, on_save: Callable[[str], None], *, copying: bool) -> None:
+        if (self._progress_lock is None or self.progress_store is None
+                or self.challenge is not None or self._challenge_transition):
+            return
+        def t(key, **kwargs):
+            return tr(self.language, key, **kwargs)
+
+        default = (t('profile_copy_default', time=datetime.now().strftime('%m-%d %H:%M:%S'))
+                   if copying else self._default_profile_name(self.record_directory))
+        dialog = QDialog(parent)
+        dialog.setWindowTitle(t('profile_copy' if copying else 'profile_rename'))
+        dialog.setMinimumWidth(430 if copying else 380)
+        layout = QVBoxLayout(dialog)
+        title = QLabel(t('profile_copy_name') if copying else default, dialog)
+        layout.addWidget(title)
+        field = QLineEdit(default if copying else profile_label(self.record_directory), dialog)
+        field.setPlaceholderText(default)
+        field.setClearButtonEnabled(True)
+        field.selectAll()
+        title.setBuddy(field)
+        layout.addWidget(field)
+        hint = QLabel(dialog)
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, dialog)
+        save = buttons.button(QDialogButtonBox.StandardButton.Save)
+        save.setText(t('profile_copy' if copying else 'profile_save_name'))
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(t('confirm_no'))
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def validate(text: str) -> None:
+            try:
+                normalize_profile_label(text)
+            except ValueError:
+                save.setEnabled(False)
+                hint.setText(t('profile_name_invalid', limit=MAX_LABEL_LENGTH))
+            else:
+                save.setEnabled(True)
+                hint.setText(t('profile_copy_hint' if copying else 'profile_name_hint', limit=MAX_LABEL_LENGTH))
+
+        def commit() -> None:
+            try:
+                name = normalize_profile_label(field.text())
+                on_save(name or (default if copying else ''))
+            except (OSError, ValueError):
+                hint.setText(t('profile_copy_error' if copying else 'profile_name_error'))
+                return
+            dialog.accept()
+
+        field.textChanged.connect(validate)
+        validate(field.text())
+        buttons.accepted.connect(commit)
+        try:
+            self._exec_preferences_dialog(dialog)
+        finally:
+            dialog.deleteLater()
+
+    def _display_profile_name(self, label: QLabel, directory: Path) -> None:
+        default = self._default_profile_name(directory)
+        name = profile_label(directory) or default
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setText(label.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 200))
+        label.setAccessibleName(name)
+        label.setToolTip(f'<b>{escape(name)}</b><br>{escape(default)}' if name != default else default)
+
+    def _switch_profile(self, parent: QDialog, choices: list[tuple[Path, datetime]] | None = None) -> None:
+        if self._progress_lock is None or self.challenge is not None or self._challenge_transition:
+            return
+        current = None if self._progress_state == 'save_unavailable' else self.record_directory
+        if choices is None:
+            try:
+                choices = local_profiles(self._data_directory, current)
+            except OSError:
+                QMessageBox.warning(parent, tr(self.language, 'profile_switch'),
+                                    tr(self.language, 'profile_switch_error'))
+                return
+        dialog = ProfileSwitchDialog(parent, self.language, self._data_directory, current, choices,
+                                     self.progress_store is not None, self._default_profile_name,
+                                     self.board.position_thumbnail)
+        try:
+            if self._exec_preferences_dialog(dialog) != QDialog.DialogCode.Accepted:
+                return
+            selected = dialog.selected
+        finally:
+            dialog.deleteLater()
+        if selected is None:
+            return
+        if self.progress_store is not None and not self._save_progress():
+            QMessageBox.warning(parent, tr(self.language, 'profile_switch'),
+                                tr(self.language, 'profile_switch_save_error'))
+            return
+        try:
+            selected.activate(self._data_directory)
+        except (OSError, ValueError):
+            QMessageBox.warning(parent, tr(self.language, 'profile_switch'),
+                                tr(self.language, 'profile_switch_error'))
+            return
+        self._use_profile(selected.store, selected.profile, selected.game)
         parent.accept()
 
     def _open_data_folder(self) -> None:
@@ -2434,9 +2640,42 @@ class MainWindow(QMainWindow):
         dialog.resize(650, 620)
         dialog.setStyleSheet(DIALOG_STYLE)
         layout = QVBoxLayout(dialog)
+        heading_row = QHBoxLayout()
         title = QLabel(t('stats_title'), dialog)
         title.setFont(font(16, True))
-        layout.addWidget(title)
+        identity = QVBoxLayout()
+        identity.setSpacing(2)
+        identity.addWidget(title)
+        heading_row.addLayout(identity)
+        heading_row.addStretch()
+        if self.progress_store is not None or self._progress_state == 'save_locked':
+            name_label = QLabel(dialog)
+            self._display_profile_name(name_label, self.record_directory)
+            identity.addWidget(name_label)
+        if self._progress_lock is not None and self.challenge is None and not self._challenge_transition:
+            current = None if self._progress_state == 'save_unavailable' else self.record_directory
+            try:
+                can_switch = has_local_profiles(self._data_directory, current)
+            except OSError:
+                can_switch = False
+            if self.progress_store is not None:
+                rename = QPushButton(t('profile_rename'), dialog)
+                rename.setAutoDefault(False)
+                rename.clicked.connect(lambda: self._rename_profile(dialog, name_label))
+                heading_row.addWidget(rename)
+                copy = QPushButton(t('profile_copy'), dialog)
+                copy.setAutoDefault(False)
+                def copy_and_close():
+                    if self._copy_profile(dialog):
+                        dialog.accept()
+                copy.clicked.connect(copy_and_close)
+                heading_row.addWidget(copy)
+            if can_switch:
+                switch = QPushButton(t('profile_switch'), dialog)
+                switch.setAutoDefault(False)
+                switch.clicked.connect(lambda: self._switch_profile(dialog))
+                heading_row.addWidget(switch)
+        layout.addLayout(heading_row)
         scroll = QScrollArea(dialog)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -2494,12 +2733,38 @@ class MainWindow(QMainWindow):
         rows.addStretch()
         scroll.setWidget(content)
         layout.addWidget(scroll)
-        status = QLabel(t(self._progress_state), dialog)
-        if self._last_saved is not None:
-            status.setText(status.text() + ' · ' + t('save_last', time=self._last_saved))
+        status = QLabel(dialog)
         wrap_to_available_width(status)
+        retry = None
+
+        def update_status():
+            state = self._progress_state
+            message = t('save_conflict_detail' if state == 'save_conflict' else state)
+            if self._last_saved is not None and state != 'save_conflict':
+                message += ' · ' + t('save_last', time=self._last_saved)
+            status.setText(message)
+            if retry is not None:
+                read = state in ('save_invalid', 'save_unavailable')
+                retry.setText(t('save_reload' if read else 'save_retry'))
+                retry.setVisible(read or state in ('save_conflict', 'save_error'))
+
+        def retry_progress():
+            if self._progress_state in ('save_invalid', 'save_unavailable'):
+                if self._reload_progress(dialog):
+                    dialog.accept()
+            elif not self._save_progress(retry_conflict=True) and self._progress_state == 'save_conflict':
+                status.setText(t('profile_retry_conflict'))
+
         if self._progress_timer is not None:
-            layout.addWidget(status)
+            status_row = QHBoxLayout()
+            status_row.addWidget(status, 1)
+            if self._progress_lock is not None and self.challenge is None and not self._challenge_transition:
+                retry = QPushButton(dialog)
+                retry.setAutoDefault(False)
+                retry.clicked.connect(retry_progress)
+                status_row.addWidget(retry)
+            layout.addLayout(status_row)
+            update_status()
         buttons = QHBoxLayout()
         folder = QPushButton(t('save_folder'), dialog)
         folder.clicked.connect(self._open_data_folder)
@@ -2527,7 +2792,12 @@ class MainWindow(QMainWindow):
         button.clicked.connect(dialog.accept)
         buttons.addWidget(button)
         layout.addLayout(buttons)
-        self._exec_preferences_dialog(dialog)
+        self._save_status_changed.connect(update_status)
+        try:
+            self._exec_preferences_dialog(dialog)
+        finally:
+            self._save_status_changed.disconnect(update_status)
+            dialog.deleteLater()
 
     def _hide_achievement_notice(self):
         self._recent_achievement_ids = ()
@@ -2600,15 +2870,11 @@ class MainWindow(QMainWindow):
         was_running = self.game.running
         if was_running:
             self.game.toggle_pause()
-        while self.progress_store is not None and not self._save_progress():
-            choice = self._ask_save_failure(for_challenge=True)
-            if choice == 'discard':
-                break
-            if choice != 'retry':
-                if was_running:
-                    self.game.toggle_pause()
-                self._update_stats()
-                return
+        if not self._save_before_leaving(for_challenge=True):
+            if was_running:
+                self.game.toggle_pause()
+            self._update_stats()
+            return
         self._update_stats()
         campaign = CampaignDialog(self, difficulty.currentData(), writable)
         self._exec_preferences_dialog(campaign)
@@ -3008,13 +3274,33 @@ class MainWindow(QMainWindow):
         self._reset_board_display()
         self._save_progress()
 
+    def _save_before_leaving(self, *, for_challenge: bool) -> bool:
+        retry = False
+        while self.progress_store is not None and not self._save_progress(retry_conflict=retry):
+            choice = self._ask_save_failure(for_challenge=for_challenge)
+            if choice == 'discard':
+                return True
+            if choice == 'copy' and not for_challenge:
+                return self._copy_profile(self)
+            if choice != 'retry':
+                return False
+            retry = True
+        return True
+
     def _ask_save_failure(self, for_challenge=False) -> str:
         t = lambda key: tr(self.language, key)
         dialog = QMessageBox(self)
         dialog.setStyleSheet(DIALOG_STYLE)
         dialog.setWindowTitle(t('challenge_title' if for_challenge else 'save_close_title'))
-        dialog.setText(t('challenge_save_before' if for_challenge else 'save_close_message'))
+        message = t('challenge_save_before' if for_challenge else 'save_close_message')
+        allow_copy = (self._progress_state == 'save_conflict' and not for_challenge and self.challenge is None)
+        if allow_copy:
+            message = t('profile_copy_on_close')
+        elif self._progress_state == 'save_conflict':
+            message = t('save_conflict_detail') + '\n\n' + message
+        dialog.setText(message)
         dialog.setIcon(QMessageBox.Icon.Warning)
+        copy = dialog.addButton(t('profile_copy'), QMessageBox.ButtonRole.ActionRole) if allow_copy else None
         retry = dialog.addButton(t('save_retry'), QMessageBox.ButtonRole.AcceptRole)
         discard = dialog.addButton(t('challenge_start_unsaved' if for_challenge else 'save_discard'), QMessageBox.ButtonRole.DestructiveRole)
         cancel = dialog.addButton(t('confirm_no' if for_challenge else 'save_cancel_close'), QMessageBox.ButtonRole.RejectRole)
@@ -3022,6 +3308,8 @@ class MainWindow(QMainWindow):
         dialog.setEscapeButton(cancel)
         dialog.exec()
         clicked = dialog.clickedButton()
+        if copy is not None and clicked == copy:
+            return 'copy'
         return 'retry' if clicked == retry else 'discard' if clicked == discard else 'cancel'
 
     def closeEvent(self, event) -> None:
@@ -3038,15 +3326,11 @@ class MainWindow(QMainWindow):
         self._win_timer.stop()
         self._restart_confirming = True
         try:
-            while self.progress_store is not None and not self._save_progress():
-                choice = self._ask_save_failure()
-                if choice == 'discard':
-                    break
-                if choice != 'retry':
-                    event.ignore()
-                    if self._progress_timer is not None:
-                        self._progress_timer.start()
-                    return
+            if not self._save_before_leaving(for_challenge=False):
+                event.ignore()
+                if self._progress_timer is not None:
+                    self._progress_timer.start()
+                return
         finally:
             self._restart_confirming = False
             if self._progress_timer is not None and self._progress_timer.isActive():
