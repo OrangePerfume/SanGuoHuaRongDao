@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -45,9 +46,10 @@ from .motion import ANIMATION_DURATIONS_MS, MotionTrack
 from .records import RecordStore
 from .progress import InvalidProgress, Profile, ProgressConflict, ProgressStore
 from .profile_transfer import (
-    ARCHIVE_SUFFIX, MAX_LABEL_LENGTH, ImportPreview, active_record_directory,
-    export_profile, has_local_profiles, import_profile, local_profiles, normalize_profile_label,
-    preview_local_profile, profile_label, rename_profile, save_profile_copy,
+    ARCHIVE_SUFFIX, MAX_LABEL_LENGTH, ImportPreview, LocalProfilePreview, active_record_directory,
+    copy_local_profile, export_local_profile, export_profile, import_profile, local_profiles,
+    normalize_profile_label, preview_local_profile, profile_label, rename_local_profile, rename_profile, save_profile_copy,
+    set_local_profile_archived,
 )
 from .profile_switch import ProfileSwitchDialog
 from .practice_checkins import PracticeCheckins
@@ -174,6 +176,8 @@ def image_fill(painter: QPainter, pixmap: QPixmap, dest: QRectF, bias_y: float =
 
 
 class BoardWidget(QWidget):
+    WIN_BANNER_MS = 5000
+
     move_requested = Signal(int, int, int, int)
     group_move_requested = Signal(object, int, int, int)
     selection_changed = Signal(str)
@@ -211,6 +215,14 @@ class BoardWidget(QWidget):
         self._animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._animation.valueChanged.connect(self._frame)
         self._animation.finished.connect(self._end_animation)
+        # The celebration is transient UI state, not part of the saved game.
+        self._win_banner_game: GameModel | None = None
+        self._win_banner_deadline = 0.0
+        self._win_banner_timer = QTimer(self)
+        self._win_banner_timer.setSingleShot(True)
+        self._win_banner_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._win_banner_timer.setInterval(self.WIN_BANNER_MS)
+        self._win_banner_timer.timeout.connect(self.clear_win_banner)
 
     def set_board_opacity(self, value: object) -> None:
         opacity = normalize_board_opacity(value)
@@ -338,10 +350,36 @@ class BoardWidget(QWidget):
         self.update()
         self.animation_settled.emit()
 
-    def animate(self, index: int, original_pos: int) -> None:
-        self.animate_group({index: original_pos})
+    @property
+    def win_banner_visible(self) -> bool:
+        # The monotonic deadline also prevents repainting an expired banner
+        # when a delayed Qt event loop has not processed the timeout yet.
+        return (self._win_banner_game is self.game and self.game.finished
+                and time.monotonic() < self._win_banner_deadline)
 
-    def animate_group(self, original_positions: dict[int, int]) -> None:
+    def _show_win_banner(self) -> None:
+        self._win_banner_game = self.game
+        self._win_banner_deadline = time.monotonic() + self.WIN_BANNER_MS / 1000
+        self._win_banner_timer.start()
+        self.update()
+
+    def clear_win_banner(self) -> None:
+        was_shown = self._win_banner_game is not None
+        self._win_banner_timer.stop()
+        self._win_banner_game = None
+        self._win_banner_deadline = 0.0
+        if was_shown:
+            self.update()
+
+    def animate(self, index: int, original_pos: int, *, completed: bool = False) -> None:
+        self.animate_group({index: original_pos}, completed=completed)
+
+    def animate_group(self, original_positions: dict[int, int], *, completed: bool = False) -> None:
+        # Only a successful player move can request a new celebration.
+        if completed and self.game.finished:
+            self._show_win_banner()
+        else:
+            self.clear_win_banner()
         active = self._motion.retarget(original_positions, self.game.positions)
         self._animation.stop()
         if active:
@@ -351,6 +389,7 @@ class BoardWidget(QWidget):
             self.animation_settled.emit()
 
     def clear_animation(self) -> None:
+        self.clear_win_banner()
         self._animation.stop()
         self._motion.complete()
         self._pressed_index = None
@@ -561,7 +600,7 @@ class BoardWidget(QWidget):
             painter.setPen(c("#F2D6A0"))
             painter.setFont(font(28,True))
             painter.drawText(board_rect, Qt.AlignmentFlag.AlignCenter, tr(self.language, "board_pause"))
-        if self.game.finished:
+        if self.win_banner_visible:
             painter.setBrush(c("#1A3929",228))
             plaque=QRectF(x0+unit*.35,y0+unit*2.15,unit*3.3,unit*.75)
             painter.setPen(QPen(c("#E8CA88"),2))
@@ -2414,13 +2453,19 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, t('save_backup'),
                                     tr(self.language, 'save_backup_done', folder=backup.parent.name))
 
-    def _export_profile(self, parent: QDialog) -> None:
-        if self.progress_store is None or self.challenge is not None or self._challenge_transition:
+    def _export_profile(self, parent: QDialog, selected: LocalProfilePreview | None = None) -> None:
+        if self.challenge is not None or self._challenge_transition:
+            return
+        if selected is None and self.progress_store is None:
+            return
+        if selected is not None and self._progress_lock is None:
             return
         t = lambda key: tr(self.language, key)
-        code = '' if self.record_directory == self._data_directory else '-' + self.record_directory.name[-8:].upper()
+        directory = self.record_directory if selected is None else selected.store.path.parent
+        title = t('profile_export' if selected is None else 'profile_export_selected')
+        code = '' if directory == self._data_directory else '-' + directory.name[-8:].upper()
         filename = f'SanGuoHuaRongDao{code}-{datetime.now():%Y%m%d-%H%M%S}{ARCHIVE_SUFFIX}'
-        picker = QFileDialog(parent, t('profile_export'), str(Path.home()), t('profile_archive_filter'))
+        picker = QFileDialog(parent, title, str(Path.home()), t('profile_archive_filter'))
         picker.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
         picker.setDefaultSuffix(ARCHIVE_SUFFIX[1:])
         picker.selectFile(filename)
@@ -2428,18 +2473,23 @@ class MainWindow(QMainWindow):
             return
         destination = Path(picker.selectedFiles()[0])
         try:
-            export_profile(destination, self.record_directory, self.game, self.profile)
+            if selected is None:
+                export_profile(destination, directory, self.game, self.profile)
+            else:
+                export_local_profile(destination, self._data_directory, selected)
         except (OSError, ValueError):
-            QMessageBox.warning(parent, t('profile_export'), t('profile_export_error'))
+            error = 'profile_export_error' if selected is None else 'profile_export_selected_error'
+            QMessageBox.warning(parent, title, t(error))
         else:
-            QMessageBox.information(parent, t('profile_export'), t('profile_export_done'))
+            QMessageBox.information(parent, title, t('profile_export_done'))
 
-    def _import_profile(self, parent: QDialog) -> None:
+    def _import_profile(self, parent: QDialog, *, activate: bool = True) -> Path | None:
         if self._progress_lock is None or self.challenge is not None or self._challenge_transition:
             return
         t = lambda key, **kwargs: tr(self.language, key, **kwargs)
+        title = t('profile_import' if activate else 'profile_import_local')
         filename, _ = QFileDialog.getOpenFileName(
-            parent, t('profile_import'), str(Path.home()),
+            parent, title, str(Path.home()),
             ';;'.join((t('profile_archive_filter'), t('profile_legacy_filter'))))
         if not filename:
             return
@@ -2454,24 +2504,30 @@ class MainWindow(QMainWindow):
                   challenges=preview.challenges, campaigns=preview.campaigns),
                 t('profile_import_preview_activity', achievements=preview.achievements, checkins=preview.checkins),
             ))
-            message = details + '\n\n' + t('profile_import_confirm')
-            if not self._confirm_discard(t('profile_import'), message, parent=parent):
+            message = details + '\n\n' + t('profile_import_confirm' if activate else 'profile_import_local_confirm')
+            if not self._confirm_discard(title, message, parent=parent):
                 return False
-            if self.progress_store is None or self._save_progress():
+            if not activate or self.progress_store is None or self._save_progress():
                 return True
             QMessageBox.warning(parent, t('profile_import'), t('profile_save_before_import_error'))
             return False
 
         try:
-            imported = import_profile(source, self._data_directory, confirm=confirm)
+            imported = import_profile(source, self._data_directory, confirm=confirm, activate=activate)
         except (OSError, ValueError):
-            QMessageBox.warning(parent, t('profile_import'), t('profile_import_error'))
+            QMessageBox.warning(parent, title, t('profile_import_error'))
             return
         if imported is None:
             return
-        self._use_profile(*imported)
-        QMessageBox.information(parent, t('profile_import'), t('profile_import_done'))
-        parent.accept()
+        directory = imported[0].path.parent
+        if activate:
+            self._use_profile(*imported)
+            QMessageBox.information(parent, title, t('profile_import_done'))
+            parent.accept()
+        else:
+            QMessageBox.information(parent, title,
+                                    t('profile_import_local_done', code=directory.name[-8:].upper()))
+        return directory
 
     def _use_profile(self, store: ProgressStore, profile: Profile, game: GameModel) -> None:
         self._cancel_pending_win()
@@ -2505,6 +2561,35 @@ class MainWindow(QMainWindow):
 
         self._profile_name_dialog(parent, commit, copying=False)
 
+    def _rename_selected_profile(self, parent: QDialog, selected: LocalProfilePreview) -> None:
+        self._profile_name_dialog(parent, lambda name: rename_local_profile(self._data_directory, selected, name),
+                                  copying=False, selected=selected)
+
+    def _copy_selected_profile(self, parent: QDialog, selected: LocalProfilePreview) -> None:
+        created = None
+
+        def commit(name: str) -> None:
+            nonlocal created
+            created = copy_local_profile(self._data_directory, selected, name)
+
+        self._profile_name_dialog(parent, commit, copying=True, selected=selected)
+        if created is not None:
+            QMessageBox.information(parent, tr(self.language, 'profile_copy_selected'),
+                                    tr(self.language, 'profile_copy_selected_done', code=created.name[-8:].upper()))
+
+    def _archive_selected_profile(self, parent: QDialog, selected: LocalProfilePreview) -> None:
+        if self._progress_lock is None or self.challenge is not None or self._challenge_transition:
+            return
+        archived = not selected.archived
+        t = lambda key: tr(self.language, key)
+        title = t('profile_archive_selected' if archived else 'profile_unarchive_selected')
+        if archived and not self._confirm_discard(title, t('profile_archive_confirm'), parent=parent):
+            return
+        try:
+            set_local_profile_archived(self._data_directory, selected, archived)
+        except (OSError, ValueError):
+            QMessageBox.warning(parent, title, t('profile_archive_error'))
+
     def _copy_profile(self, parent: QWidget) -> bool:
         directory = self.record_directory
         created = None
@@ -2523,22 +2608,35 @@ class MainWindow(QMainWindow):
         self._use_profile(*created)
         return True
 
-    def _profile_name_dialog(self, parent: QWidget, on_save: Callable[[str], None], *, copying: bool) -> None:
-        if (self._progress_lock is None or self.progress_store is None
+    def _profile_name_dialog(self, parent: QWidget, on_save: Callable[[str], None], *, copying: bool,
+                             selected: LocalProfilePreview | None = None) -> None:
+        if (self._progress_lock is None or (selected is None and self.progress_store is None)
                 or self.challenge is not None or self._challenge_transition):
             return
         def t(key, **kwargs):
             return tr(self.language, key, **kwargs)
 
-        default = (t('profile_copy_default', time=datetime.now().strftime('%m-%d %H:%M:%S'))
-                   if copying else self._default_profile_name(self.record_directory))
+        directory = self.record_directory if selected is None else selected.store.path.parent
+        source_name = profile_label(directory) if selected is None else selected.name
+        identity = self._default_profile_name(directory)
+        default = t('profile_copy_default', time=datetime.now().strftime('%m-%d %H:%M:%S')) if copying else identity
+        title_key = ('profile_copy' if selected is None else 'profile_copy_selected') if copying else (
+            'profile_rename' if selected is None else 'profile_rename_selected')
+        hint_key = ('profile_copy_hint' if selected is None else 'profile_copy_selected_hint') if copying else 'profile_name_hint'
+        error_key = ('profile_copy_error' if selected is None else 'profile_copy_selected_error') if copying else (
+            'profile_name_error' if selected is None else 'profile_rename_selected_error')
         dialog = QDialog(parent)
-        dialog.setWindowTitle(t('profile_copy' if copying else 'profile_rename'))
+        dialog.setWindowTitle(t(title_key))
         dialog.setMinimumWidth(430 if copying else 380)
         layout = QVBoxLayout(dialog)
+        if selected is not None and copying:
+            source = QLabel(f'{source_name} · {identity}' if source_name else identity, dialog)
+            source.setTextFormat(Qt.TextFormat.PlainText)
+            source.setWordWrap(True)
+            layout.addWidget(source)
         title = QLabel(t('profile_copy_name') if copying else default, dialog)
         layout.addWidget(title)
-        field = QLineEdit(default if copying else profile_label(self.record_directory), dialog)
+        field = QLineEdit(default if copying else source_name, dialog)
         field.setPlaceholderText(default)
         field.setClearButtonEnabled(True)
         field.selectAll()
@@ -2549,7 +2647,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(hint)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, dialog)
         save = buttons.button(QDialogButtonBox.StandardButton.Save)
-        save.setText(t('profile_copy' if copying else 'profile_save_name'))
+        save.setText(t(title_key if copying else 'profile_save_name'))
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(t('confirm_no'))
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
@@ -2562,14 +2660,14 @@ class MainWindow(QMainWindow):
                 hint.setText(t('profile_name_invalid', limit=MAX_LABEL_LENGTH))
             else:
                 save.setEnabled(True)
-                hint.setText(t('profile_copy_hint' if copying else 'profile_name_hint', limit=MAX_LABEL_LENGTH))
+                hint.setText(t(hint_key, limit=MAX_LABEL_LENGTH))
 
         def commit() -> None:
             try:
                 name = normalize_profile_label(field.text())
                 on_save(name or (default if copying else ''))
             except (OSError, ValueError):
-                hint.setText(t('profile_copy_error' if copying else 'profile_name_error'))
+                hint.setText(t(error_key))
                 return
             dialog.accept()
 
@@ -2602,14 +2700,17 @@ class MainWindow(QMainWindow):
                 return
         dialog = ProfileSwitchDialog(parent, self.language, self._data_directory, current, choices,
                                      self.progress_store is not None, self._default_profile_name,
-                                     self.board.position_thumbnail)
+                                     self.board.position_thumbnail, self._export_profile,
+                                     self._rename_selected_profile, self._copy_selected_profile,
+                                     self._archive_selected_profile,
+                                     lambda parent: self._import_profile(parent, activate=False))
         try:
             if self._exec_preferences_dialog(dialog) != QDialog.DialogCode.Accepted:
                 return
             selected = dialog.selected
         finally:
             dialog.deleteLater()
-        if selected is None:
+        if selected is None or selected.archived:
             return
         if self.progress_store is not None and not self._save_progress():
             QMessageBox.warning(parent, tr(self.language, 'profile_switch'),
@@ -2653,11 +2754,6 @@ class MainWindow(QMainWindow):
             self._display_profile_name(name_label, self.record_directory)
             identity.addWidget(name_label)
         if self._progress_lock is not None and self.challenge is None and not self._challenge_transition:
-            current = None if self._progress_state == 'save_unavailable' else self.record_directory
-            try:
-                can_switch = has_local_profiles(self._data_directory, current)
-            except OSError:
-                can_switch = False
             if self.progress_store is not None:
                 rename = QPushButton(t('profile_rename'), dialog)
                 rename.setAutoDefault(False)
@@ -2670,11 +2766,10 @@ class MainWindow(QMainWindow):
                         dialog.accept()
                 copy.clicked.connect(copy_and_close)
                 heading_row.addWidget(copy)
-            if can_switch:
-                switch = QPushButton(t('profile_switch'), dialog)
-                switch.setAutoDefault(False)
-                switch.clicked.connect(lambda: self._switch_profile(dialog))
-                heading_row.addWidget(switch)
+            manage = QPushButton(t('profile_manage'), dialog)
+            manage.setAutoDefault(False)
+            manage.clicked.connect(lambda: self._switch_profile(dialog))
+            heading_row.addWidget(manage)
         layout.addLayout(heading_row)
         scroll = QScrollArea(dialog)
         scroll.setWidgetResizable(True)
@@ -3095,7 +3190,7 @@ class MainWindow(QMainWindow):
                  else self.game.move(index,dx,dy,count))
         if changed:
             self.board.hide_targets()
-            self.board.animate(index,old)
+            self.board.animate(index,old, completed=self.game.finished)
             if self.challenge is None:
                 self._record_move(changed)
                 self._update_stats()
@@ -3110,7 +3205,7 @@ class MainWindow(QMainWindow):
                    else self.game.move_group(indices, dx, dy, count))
         if changed:
             self.board.hide_targets()
-            self.board.animate_group(original)
+            self.board.animate_group(original, completed=self.game.finished)
             if self.challenge is None:
                 self._record_move(len(indices) * changed)
                 self._update_stats()
@@ -3338,6 +3433,7 @@ class MainWindow(QMainWindow):
         if self.challenge is not None:
             self._leave_challenge()
         self._cancel_pending_win()
+        self.board.clear_win_banner()
         self.progress_store = None
         if self._progress_lock is not None:
             self._progress_lock.unlock()
@@ -3688,6 +3784,7 @@ class PracticePuzzleDialog(QDialog):
         self.timer = QTimer(self, interval=250)
         self.timer.timeout.connect(self.refresh)
         self.finished.connect(self.timer.stop)
+        self.finished.connect(self.board.clear_win_banner)
         if daily is not None:
             self._select_practice_layout(daily.layout)
         elif puzzle is not None:
@@ -3745,7 +3842,7 @@ class PracticePuzzleDialog(QDialog):
         if self.game.move_group(indices, dx, dy, count):
             self.board.hide_targets()
             self._clear_hint()
-            self.board.animate_group({i: before[i] for i in indices})
+            self.board.animate_group({i: before[i] for i in indices}, completed=self.game.finished)
             if self.game.finished and self.daily is not None and self.daily.day == date.today():
                 self._record_checkin(self.daily.day)
             self.refresh()
@@ -3863,6 +3960,7 @@ class CampaignDialog(QDialog):
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.refresh)
         self.finished.connect(lambda _code: self.timer.stop())
+        self.finished.connect(self.board.clear_win_banner)
         self.refresh()
 
     def t(self, key, **kw):
@@ -3892,7 +3990,7 @@ class CampaignDialog(QDialog):
         before = {i: positions[i] for i in indices}
         if session.move(indices, dx, dy, count):
             self.board.hide_targets()
-            self.board.animate_group(before)
+            self.board.animate_group(before, completed=self.board.game.finished)
         self.refresh()
 
     def advance(self):

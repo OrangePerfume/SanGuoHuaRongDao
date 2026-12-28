@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 
+from .storage_io import open_regular_file, regular_or_missing
 from .challenge import challenge_specs, stars_for, DIFFICULTIES
 from .challenge_records import ChallengeRecords
 from .puzzles import PUZZLES
@@ -83,7 +84,7 @@ class AchievementStore:
 
     def load(self):
         try:
-            with self.path.open('rb') as src:
+            with open_regular_file(self.path) as src:
                 raw = src.read(4097)
         except FileNotFoundError:
             return frozenset()
@@ -116,6 +117,7 @@ class AchievementStore:
                 json.dump({'schema': 1, 'unlocked': sorted(after)}, dst)
                 dst.flush()
                 os.fsync(dst.fileno())
+            regular_or_missing(self.path)
             os.replace(tmp, self.path)
         finally:
             if tmp is not None:

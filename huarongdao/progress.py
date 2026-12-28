@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 from dataclasses import dataclass, field
 
@@ -13,6 +14,7 @@ from .core import BOARD_W, BOARD_H, PIECES, shifted_group, valid, won
 from .model import GameModel
 from .puzzles import PUZZLES
 from .records import RecordStore, _valid_score
+from .storage_io import open_regular_file
 
 SCHEMA = 1
 MAX_BYTES = 2 * 1024 * 1024
@@ -33,7 +35,7 @@ class ProgressConflict(OSError):
 
 def _same_contents(original: Path, backup: Path) -> bool:
     # An invalid save can be larger than MAX_BYTES. Compare it in bounded blocks.
-    with original.open('rb') as source, backup.open('rb') as target:
+    with open_regular_file(original) as source, open_regular_file(backup) as target:
         while block := source.read(64 * 1024):
             if block != target.read(len(block)):
                 return False
@@ -226,7 +228,7 @@ class ProgressStore:
 
     def load(self, game: GameModel, *, require_file: bool = False) -> Profile:
         try:
-            with self.path.open('rb') as stream:
+            with open_regular_file(self.path) as stream:
                 raw = stream.read(MAX_BYTES + 1)
         except FileNotFoundError:
             if require_file:
@@ -252,14 +254,20 @@ class ProgressStore:
         """Check that the player is still selecting the exact snapshot they saw."""
         if self._last_raw is None:
             return False
-        with self.path.open('rb') as stream:
+        with open_regular_file(self.path) as stream:
             return stream.read(MAX_BYTES + 1) == self._last_raw
 
     def _check_before_save(self) -> None:
         # A moved file can be recreated. Never overwrite a different file left in its place.
+        try:
+            mode = self.path.lstat().st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(mode):
+            raise ProgressConflict('The save is not a regular file')
         if self._last_raw is None and not self._expect_missing:
             return
-        if self.path.is_symlink() or (self.path.is_file() and not self.matches_loaded_file()):
+        if not self.matches_loaded_file():
             raise ProgressConflict('The save has changed on disk')
 
     def verify_saved_snapshot(self) -> None:
@@ -318,7 +326,7 @@ class ProgressStore:
             else:
                 replacement = ProgressStore(directory / 'restart.tmp')
                 replacement.save(GameModel(), restart)
-                with self.path.open('rb') as source, backup.open('xb') as target:
+                with open_regular_file(self.path) as source, backup.open('xb') as target:
                     shutil.copyfileobj(source, target)
                     target.flush()
                     os.fsync(target.fileno())
@@ -347,6 +355,13 @@ class ProgressStore:
         if raw == self._last_raw and self.path.is_file():
             self._check_before_save()
             return False
+        try:
+            mode = self.path.lstat().st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(mode):
+                raise ProgressConflict('The save is not a regular file')
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = None
         try:

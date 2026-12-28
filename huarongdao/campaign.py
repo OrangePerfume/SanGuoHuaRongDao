@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 
+from .storage_io import open_regular_file, regular_or_missing
 from .challenge import ChallengeSession, ChallengeSpec, ChallengeResult, DIFFICULTIES, stars_for
 
 CAMPAIGN_VERSION = 1
@@ -125,7 +126,7 @@ class CampaignRecords:
 
     def load(self):
         try:
-            with self.path.open('rb') as src:
+            with open_regular_file(self.path) as src:
                 raw = src.read(4097)
         except FileNotFoundError:
             return {}
@@ -155,6 +156,7 @@ class CampaignRecords:
                 json.dump(data, dst)
                 dst.flush()
                 os.fsync(dst.fileno())
+            regular_or_missing(self.path)
             os.replace(tmp, self.path)
         finally:
             if tmp is not None:

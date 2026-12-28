@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 
+from .storage_io import open_regular_file, regular_or_missing
 from .challenge import ChallengeSession, ChallengeSpec, ChallengeStatus, DailyChallengeSpec, stars_for
 from .core import won
 
@@ -60,7 +61,7 @@ class ChallengeRecords:
 
     def load(self) -> dict[str, int]:
         try:
-            with self.path.open('rb') as source:
+            with open_regular_file(self.path) as source:
                 raw = source.read(MAX_BYTES + 1)
         except FileNotFoundError:
             return {}
@@ -96,6 +97,7 @@ class ChallengeRecords:
                 json.dump({**self._identity(), **result}, dest)
                 dest.flush()
                 os.fsync(dest.fileno())
+            regular_or_missing(self.path)
             os.replace(tmp, self.path)
         finally:
             if tmp is not None:
