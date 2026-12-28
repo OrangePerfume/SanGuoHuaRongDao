@@ -25,6 +25,264 @@ class ProgressGuiTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_archive_view_and_full_id_search_preserve_current_game_and_exact_selection(self):
+        import os
+        from PySide6.QtWidgets import QDialog
+        from huarongdao.gui import MainWindow
+        from huarongdao.model import GameModel
+        from huarongdao.profile_transfer import active_record_directory, profile_archived
+        from huarongdao.progress import ProgressStore
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second = (root / ('profile-' + key * 24 + '12345678') for key in 'ab')
+            for rank, folder in enumerate((first, second)):
+                path = folder / 'progress.json'
+                ProgressStore(path).save(GameModel(), Profile())
+                (folder / 'profile-name.txt').write_text('Same name', encoding='utf-8')
+                os.utime(path, (1700000000 + rank, 1700000000 + rank))
+            window = MainWindow()
+            window.enable_progress(root)
+            live = window.game
+            live.select_puzzle('first_arrival')
+            try:
+                def inspect(dialog):
+                    self.assertEqual(dialog.view_mode.currentData(), 'normal')
+                    self.assertEqual(dialog.selector.count(), 2)
+                    dialog.search.setText(first.name.removeprefix('profile-').upper())
+                    self.assertEqual(dialog.selector.count(), 1)
+                    self.assertEqual(dialog.selected.store.path.parent, first)
+                    self.assertIn(first.name.removeprefix('profile-').upper(), dialog.record_id.text())
+                    dialog.search.setText('same name')
+                    self.assertEqual(dialog.selector.count(), 2)
+                    self.assertEqual(dialog.selected.store.path.parent, first)
+                    with patch.object(window, '_confirm_discard', return_value=False):
+                        dialog.archive_button.click()
+                    self.assertFalse(profile_archived(first))
+                    self.assertEqual(dialog.selected.store.path.parent, first)
+                    with patch.object(window, '_confirm_discard', return_value=True):
+                        dialog.archive_button.click()
+                    self.assertTrue(profile_archived(first))
+                    self.assertFalse(profile_archived(second))
+                    self.assertEqual(dialog.selector.count(), 1)
+                    self.assertEqual(dialog.selector.currentIndex(), -1)
+                    self.assertIsNone(dialog.selected)
+                    self.assertFalse(dialog.archive_button.isEnabled())
+                    self.assertEqual(dialog.record_id.text(), '')
+                    dialog.view_mode.setCurrentIndex(dialog.view_mode.findData('archived'))
+                    self.assertEqual(dialog.selector.count(), 1)
+                    self.assertEqual(dialog.selected.store.path.parent, first)
+                    self.assertTrue(dialog.selected.archived)
+                    self.assertFalse(dialog.switch.isEnabled())
+                    self.assertTrue(dialog.rename_button.isEnabled())
+                    self.assertTrue(dialog.copy_button.isEnabled())
+                    self.assertTrue(dialog.export_button.isEnabled())
+                    self.assertTrue(dialog.archive_button.isEnabled())
+                    dialog.view_mode.setCurrentIndex(dialog.view_mode.findData('all'))
+                    self.assertEqual(dialog.selector.count(), 2)
+                    self.assertEqual(dialog.selected.store.path.parent, first)
+                    dialog.archive_button.click()
+                    self.assertFalse(profile_archived(first))
+                    self.assertEqual(dialog.selected.store.path.parent, first)
+                    self.assertTrue(dialog.switch.isEnabled())
+                    self.assertEqual(dialog.search.text(), 'same name')
+                    self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+                    return QDialog.DialogCode.Rejected
+
+                with patch.object(window, '_exec_preferences_dialog', side_effect=inspect), \
+                        patch.object(window, '_save_progress') as save:
+                    window._switch_profile(QDialog(window))
+                    save.assert_not_called()
+                self.assertIs(window.game, live)
+                self.assertEqual(window.game.puzzle_id, 'first_arrival')
+                self.assertEqual(active_record_directory(root), root)
+            finally:
+                window.close()
+
+    def test_only_archived_record_is_discoverable_but_cannot_be_activated(self):
+        from PySide6.QtWidgets import QDialog
+        from huarongdao.gui import MainWindow
+        from huarongdao.model import GameModel
+        from huarongdao.profile_transfer import active_record_directory, profile_archived
+        from huarongdao.progress import ProgressStore
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / ('profile-' + 'e' * 32)
+            ProgressStore(source / 'progress.json').save(GameModel(), Profile())
+            (source / 'profile-archived').write_bytes(b'1\n')
+            window = MainWindow()
+            window.enable_progress(root)
+            try:
+                def inspect(dialog):
+                    self.assertEqual(dialog.view_mode.currentData(), 'archived')
+                    self.assertTrue(dialog.selected.archived)
+                    self.assertFalse(dialog.switch.isEnabled())
+                    return QDialog.DialogCode.Accepted
+
+                with patch.object(window, '_exec_preferences_dialog', side_effect=inspect), \
+                        patch.object(window, '_save_progress') as save:
+                    window._switch_profile(QDialog(window))
+                    save.assert_not_called()
+                self.assertTrue(profile_archived(source))
+                self.assertEqual(active_record_directory(root), root)
+            finally:
+                window.close()
+
+    def test_manage_selected_record_with_filter_without_switching_or_saving_current_game(self):
+        import os
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLineEdit
+        from huarongdao.gui import MainWindow
+        from huarongdao.model import GameModel
+        from huarongdao.profile_transfer import active_record_directory, load_local_profile, profile_label
+        from huarongdao.progress import ProgressStore
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second = (root / ('profile-' + key * 32) for key in 'ab')
+            for rank, folder in enumerate((first, second)):
+                game = GameModel()
+                if folder == second:
+                    game.move(8, 1, 0)
+                path = folder / 'progress.json'
+                ProgressStore(path).save(game, Profile())
+                (folder / 'profile-name.txt').write_text('Same', encoding='utf-8')
+                os.utime(path, (1700000000 + rank, 1700000000 + rank))
+            window = MainWindow()
+            window.enable_progress(root)
+            live = window.game
+            live.select_puzzle('first_arrival')
+            original = (second / 'progress.json').read_bytes()
+            try:
+                def inspect(dialog):
+                    nonlocal action
+                    # The outer dialog uses the same dispatcher as the name editor.
+                    if not hasattr(dialog, 'rename_button'):
+                        if action == 'cancel':
+                            return QDialog.DialogCode.Rejected
+                        field = dialog.findChild(QLineEdit)
+                        save = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save)
+                        field.setText('棋' * 25)
+                        self.assertFalse(save.isEnabled())
+                        field.setText(action)
+                        self.assertTrue(save.isEnabled())
+                        save.click()
+                        return dialog.result()
+                    dialog.search.setText('same')
+                    self.assertEqual(dialog.selected.store.path.parent, second)
+                    action = 'cancel'
+                    dialog.rename_button.click()
+                    self.assertEqual(profile_label(second), 'Same')
+                    dialog.copy_button.click()
+                    self.assertEqual(dialog.selector.count(), 2)
+                    action = 'Renamed'
+                    dialog.rename_button.click()
+                    self.assertEqual(profile_label(second), 'Renamed')
+                    self.assertEqual(profile_label(first), 'Same')
+                    self.assertEqual(dialog.search.text(), 'same')
+                    self.assertEqual(dialog.selector.count(), 1)
+                    self.assertEqual(dialog.selector.currentIndex(), -1)
+                    self.assertIsNone(dialog.selected)
+                    self.assertFalse(dialog.rename_button.isEnabled())
+                    self.assertFalse(dialog.copy_button.isEnabled())
+                    self.assertFalse(dialog.archive_button.isEnabled())
+                    dialog.search.clear()
+                    self.assertEqual(dialog.selected.store.path.parent, second)
+                    action = 'Snapshot'
+                    dialog.copy_button.click()
+                    self.assertEqual(dialog.selected.store.path.parent, second)
+                    self.assertEqual(dialog.selector.count(), 3)
+                    dialog.search.setText('snapshot')
+                    copy = dialog.selected.store.path.parent
+                    self.assertNotIn(copy, (first, second))
+                    self.assertEqual(profile_label(copy), 'Snapshot')
+                    self.assertEqual(load_local_profile(root, copy)[2].steps, 1)
+                    self.assertEqual((second / 'progress.json').read_bytes(), original)
+                    self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+                    self.assertIs(window.game, live)
+                    self.assertEqual(window.game.puzzle_id, 'first_arrival')
+                    self.assertEqual(active_record_directory(root), root)
+                    return QDialog.DialogCode.Rejected
+
+                action = 'cancel'
+                with patch.object(window, '_exec_preferences_dialog', side_effect=inspect), \
+                        patch.object(window, '_save_progress') as save, \
+                        patch('huarongdao.gui.QMessageBox.information') as notice:
+                    window._switch_profile(QDialog(window))
+                    save.assert_not_called()
+                    notice.assert_called_once()
+            finally:
+                window.close()
+
+    def test_sort_and_export_selected_record_without_switching_or_saving_live_game(self):
+        import os
+        from PySide6.QtWidgets import QDialog
+        from huarongdao.gui import MainWindow
+        from huarongdao.model import GameModel
+        from huarongdao.profile_transfer import active_record_directory, import_profile
+        from huarongdao.progress import ProgressStore
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second, third = (root / ('profile-' + key * 32) for key in 'abc')
+            for rank, (folder, name) in enumerate(((first, 'Copy Zebra'), (second, 'Copy Alpha'), (third, 'Other'))):
+                game = GameModel()
+                if folder == second:
+                    game.move(8, 1, 0)
+                path = folder / 'progress.json'
+                ProgressStore(path).save(game, Profile())
+                (folder / 'profile-name.txt').write_text(name, encoding='utf-8')
+                os.utime(path, (1700000000 + rank, 1700000000 + rank))
+            window = MainWindow()
+            window.enable_progress(root)
+            live = window.game
+            live.select_puzzle('first_arrival')
+            archive = root / 'selected.hrdsave'
+            try:
+                def inspect(dialog):
+                    def select_order(order, expected_row):
+                        dialog.sort_order.setCurrentIndex(dialog.sort_order.findData(order))
+                        self.assertEqual(dialog.selector.currentIndex(), expected_row)
+                        self.assertEqual(dialog.selected.store.path.parent, second)
+                        self.assertEqual(dialog.search.text(), 'copy')
+                    dialog.search.setText('copy')
+                    self.assertEqual(dialog.selector.count(), 2)
+                    self.assertEqual(dialog.selected.store.path.parent, second)
+                    select_order('oldest', 1)
+                    select_order('name', 0)
+                    select_order('newest', 0)
+                    dialog.search.setText('no match')
+                    self.assertFalse(dialog.export_button.isEnabled())
+                    dialog.search.setText('copy')
+                    self.assertTrue(dialog.export_button.isEnabled())
+                    with patch('huarongdao.gui.QFileDialog') as picker, \
+                            patch('huarongdao.gui.QMessageBox.information') as info:
+                        instance = picker.return_value
+                        instance.selectedFiles.return_value = [str(archive)]
+                        instance.exec.return_value = QDialog.DialogCode.Rejected
+                        dialog.export_button.click()
+                        self.assertFalse(archive.exists())
+                        info.assert_not_called()
+                        instance.exec.return_value = QDialog.DialogCode.Accepted
+                        dialog.export_button.click()
+                        self.assertIn(second.name[-8:].upper(), instance.selectFile.call_args.args[0])
+                        info.assert_called_once()
+                    self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+                    self.assertIs(window.game, live)
+                    self.assertEqual(window.game.puzzle_id, 'first_arrival')
+                    self.assertEqual(active_record_directory(root), root)
+                    return QDialog.DialogCode.Rejected
+
+                with patch.object(window, '_exec_preferences_dialog', side_effect=inspect), \
+                        patch.object(window, '_save_progress') as save:
+                    window._switch_profile(QDialog(window))
+                    save.assert_not_called()
+                new_computer = root / 'new'
+                new_computer.mkdir()
+                self.assertEqual(import_profile(archive, new_computer)[2].steps, 1)
+            finally:
+                window.close()
+
     def test_name_edit_updates_header_and_can_reset_in_all_languages(self):
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QLineEdit
@@ -320,7 +578,7 @@ class ProgressGuiTests(unittest.TestCase):
                     reader._open_statistics()
                 readonly = show.call_args.args[0]
                 actions = [button.text() for button in readonly.findChildren(QPushButton)]
-                self.assertNotIn(tr(reader.language, 'profile_switch'), actions)
+                self.assertNotIn(tr(reader.language, 'profile_manage'), actions)
                 self.assertNotIn(tr(reader.language, 'profile_rename'), actions)
                 self.assertNotIn(tr(reader.language, 'profile_copy'), actions)
                 with patch.object(reader, '_exec_preferences_dialog') as prompt:
@@ -332,7 +590,7 @@ class ProgressGuiTests(unittest.TestCase):
                 def choose(dialog):
                     if dialog.windowTitle() == tr(window.language, 'stats_title'):
                         switch = next(button for button in dialog.findChildren(QPushButton)
-                                      if button.text() == tr(window.language, 'profile_switch'))
+                                      if button.text() == tr(window.language, 'profile_manage'))
                         switch.click()
                         return dialog.result()
                     selector = dialog.findChild(QComboBox)
@@ -403,7 +661,7 @@ class ProgressGuiTests(unittest.TestCase):
                     stats = show.call_args.args[0]
                     show.return_value = QDialog.DialogCode.Accepted
                     switch = next(button for button in stats.findChildren(QPushButton)
-                                  if button.text() == tr(window.language, 'profile_switch'))
+                                  if button.text() == tr(window.language, 'profile_manage'))
                     switch.click()
                     preview = show.call_args.args[0]
                     self.assertIn(tr(window.language, 'profile_switch_readonly'),
@@ -494,9 +752,17 @@ class ProgressGuiTests(unittest.TestCase):
             try:
                 def inspect(dialog):
                     self.assertTrue(dialog.switch.isEnabled())
+                    self.assertTrue(dialog.export_button.isEnabled())
+                    self.assertTrue(dialog.rename_button.isEnabled())
+                    self.assertTrue(dialog.copy_button.isEnabled())
+                    self.assertTrue(dialog.archive_button.isEnabled())
                     dialog.search.setText('ZZZ')
                     self.assertEqual(dialog.message.text(), tr(language, 'profile_no_match'))
                     self.assertFalse(dialog.switch.isEnabled())
+                    self.assertFalse(dialog.export_button.isEnabled())
+                    self.assertFalse(dialog.rename_button.isEnabled())
+                    self.assertFalse(dialog.copy_button.isEnabled())
+                    self.assertFalse(dialog.archive_button.isEnabled())
                     self.assertTrue(dialog.thumbnail.pixmap().isNull())
                     self.assertIsNone(dialog.selected)
                     dialog.search.clear()
@@ -507,6 +773,10 @@ class ProgressGuiTests(unittest.TestCase):
                     self.assertEqual(dialog.progress.text(), '')
                     self.assertTrue(dialog.thumbnail.pixmap().isNull())
                     self.assertFalse(dialog.switch.isEnabled())
+                    self.assertFalse(dialog.export_button.isEnabled())
+                    self.assertFalse(dialog.rename_button.isEnabled())
+                    self.assertFalse(dialog.copy_button.isEnabled())
+                    self.assertFalse(dialog.archive_button.isEnabled())
                     path.unlink()
                     dialog.reload()
                     self.assertEqual(dialog.message.text(), tr(language, 'profile_empty'))
@@ -694,6 +964,74 @@ class ProgressGuiTests(unittest.TestCase):
                 self.assertEqual(active_record_directory(root), root)
                 self.assertIs(window.game, original)
                 self.assertEqual((bad / 'progress.json').read_bytes(), b'invalid')
+            finally:
+                window.close()
+
+    def test_manage_import_from_empty_library_without_saving_or_switching_live_game(self):
+        from PySide6.QtWidgets import QDialog, QPushButton
+        from huarongdao.gui import MainWindow
+        from huarongdao.model import GameModel
+        from huarongdao.profile_transfer import active_record_directory, export_profile, local_profiles
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            incoming = GameModel()
+            incoming.select_puzzle('first_arrival')
+            archive = root / 'backup.hrdsave'
+            export_profile(archive, root, incoming, Profile())
+            window = MainWindow()
+            try:
+                window.enable_progress(root)
+                window._make_move(8, 1, 0, 1)
+                live = window.game
+                original = (root / 'progress.json').read_bytes()
+                created = []
+
+                def inspect(dialog):
+                    if not hasattr(dialog, 'import_button'):
+                        manager = next(button for button in dialog.findChildren(QPushButton)
+                                       if button.text() == tr(window.language, 'profile_manage'))
+                        manager.click()
+                        return QDialog.DialogCode.Rejected
+                    self.assertEqual(dialog.selector.count(), 0)
+                    self.assertTrue(dialog.import_button.isEnabled())
+                    self.assertFalse(dialog.switch.isEnabled())
+                    dialog.search.setText('old search')
+                    dialog.view_mode.setCurrentIndex(dialog.view_mode.findData('archived'))
+                    dialog.sort_order.setCurrentIndex(dialog.sort_order.findData('oldest'))
+                    with patch('huarongdao.gui.QFileDialog.getOpenFileName', return_value=('', '')):
+                        dialog.import_button.click()
+                    self.assertEqual(dialog.search.text(), 'old search')
+                    self.assertEqual(dialog.view_mode.currentData(), 'archived')
+                    with patch('huarongdao.gui.QFileDialog.getOpenFileName', return_value=(str(archive), '')),                             patch.object(window, '_confirm_discard', return_value=False):
+                        dialog.import_button.click()
+                    self.assertEqual(local_profiles(root, root), [])
+                    self.assertEqual(dialog.search.text(), 'old search')
+                    with patch('huarongdao.gui.QFileDialog.getOpenFileName', return_value=(str(archive), '')),                             patch.object(window, '_confirm_discard', return_value=True) as confirm,                             patch('huarongdao.gui.QMessageBox.information') as notice:
+                        dialog.import_button.click()
+                    self.assertIn(tr(window.language, 'profile_import_local_confirm'), confirm.call_args.args[1])
+                    notice.assert_called_once()
+                    self.assertEqual(dialog.search.text(), '')
+                    self.assertEqual(dialog.view_mode.currentData(), 'normal')
+                    self.assertEqual(dialog.sort_order.currentData(), 'oldest')
+                    self.assertEqual(dialog.selector.count(), 1)
+                    self.assertTrue(dialog.switch.isEnabled())
+                    self.assertEqual(dialog.selected.game.positions, incoming.positions)
+                    created.append(dialog.selected.store.path.parent)
+                    self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+                    return QDialog.DialogCode.Rejected
+
+                # This path must work even when saving the active record would fail.
+                with patch.object(window, '_exec_preferences_dialog', side_effect=inspect),                         patch.object(window, '_save_progress', return_value=False) as save:
+                    window._open_statistics()
+                save.assert_not_called()
+                self.assertEqual(len(created), 1)
+                self.assertIs(window.game, live)
+                self.assertIs(window.board.game, live)
+                self.assertEqual(window.game.steps, 1)
+                self.assertEqual(active_record_directory(root), root)
+                self.assertEqual((root / 'progress.json').read_bytes(), original)
+                self.assertFalse(list(root.glob('.import-*')))
             finally:
                 window.close()
 

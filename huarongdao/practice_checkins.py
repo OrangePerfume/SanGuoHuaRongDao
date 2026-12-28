@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import tempfile
 
+from .storage_io import open_regular_file, regular_or_missing
+
 
 class PracticeCheckins:
     """Write only while holding the application's progress lock."""
@@ -19,7 +21,7 @@ class PracticeCheckins:
 
     def load_month(self, year: int, month: int) -> frozenset[int]:
         try:
-            with self._path(year, month).open('rb') as source:
+            with open_regular_file(self._path(year, month)) as source:
                 raw = source.read(1025)
         except FileNotFoundError:
             return frozenset()
@@ -77,6 +79,7 @@ class PracticeCheckins:
                 json.dump({'schema': 1, 'month': day.isoformat()[:7], 'days': sorted(days | {day.day})}, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
+            regular_or_missing(target)
             os.replace(temporary, target)
         finally:
             if temporary is not None:

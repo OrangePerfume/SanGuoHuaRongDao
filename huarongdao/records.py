@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 
+from .storage_io import open_regular_file, regular_or_missing
 from .puzzles import DEFAULT_PUZZLE, PUZZLES
 
 
@@ -34,7 +35,7 @@ class RecordStore:
 
     def load(self) -> dict[str, int]:
         try:
-            with self.path.open('rb') as source:
+            with open_regular_file(self.path) as source:
                 raw = source.read(MAX_RECORD_BYTES + 1)
             if len(raw) > MAX_RECORD_BYTES:
                 return {}
@@ -63,6 +64,7 @@ class RecordStore:
                 json.dump({"steps": steps, "seconds": seconds}, f, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
+            regular_or_missing(target)
             os.replace(tmp_path, target)
         finally:
             if tmp_path is not None:

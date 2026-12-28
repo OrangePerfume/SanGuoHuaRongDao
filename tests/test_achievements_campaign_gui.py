@@ -77,6 +77,31 @@ class AchievementCampaignGuiTests(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_campaign_completion_banner_clears_when_advancing_stage(self):
+        from huarongdao.gui import MainWindow, CampaignDialog
+        from huarongdao.core import BOARD_W, index_for_solver_move, shortest_path
+        win = MainWindow()
+        dialog = CampaignDialog(win, 'standard', False)
+        try:
+            dialog.clock.start()
+            dialog.timer.start()
+            game = dialog.campaign.session.game
+            for move in shortest_path(game.positions):
+                piece = index_for_solver_move(game.positions, move)
+                dialog.move_group((piece,), move.target % BOARD_W - move.source % BOARD_W,
+                                  move.target // BOARD_W - move.source // BOARD_W, 1)
+            self.assertTrue(dialog.campaign.session.game.finished)
+            self.assertTrue(dialog.board.win_banner_visible)
+            animation = dialog.board._animation
+            animation.setCurrentTime(animation.duration())
+            dialog.advance()
+            self.assertFalse(dialog.board.game.finished)
+            self.assertFalse(dialog.board.win_banner_visible)
+            self.assertFalse(dialog.board._win_banner_timer.isActive())
+        finally:
+            dialog.close()
+            win.close()
+
     def test_campaign_completion_preserves_classic_and_unlocks_achievement(self):
         from huarongdao.gui import MainWindow, CampaignDialog
         with TemporaryDirectory() as td:

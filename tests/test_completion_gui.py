@@ -41,10 +41,13 @@ class CompletionGuiTests(unittest.TestCase):
         win._make_move(0, 0, 1, 1)
         self.assertTrue(win.game.finished)
         self.assertTrue(win._win_pending)
+        self.assertTrue(win.board.win_banner_visible)
         self.assertFalse(win._win_timer.isActive())
         win._undo()
         self.assertFalse(win.game.finished)
         self.assertFalse(win._win_pending)
+        self.assertFalse(win.board.win_banner_visible)
+        self.assertFalse(win.board._win_banner_timer.isActive())
         win._make_move(0, 0, 1, 1)
         self.assertTrue(win.game.finished)
         win._win()  # A stale callback cannot interrupt the new animation.
@@ -72,6 +75,7 @@ class CompletionGuiTests(unittest.TestCase):
         win._make_group_move((0, 6), 0, 1, 1)
         self.assertTrue(win.game.finished)
         self.assertEqual(win.game.steps, 2)
+        self.assertTrue(win.board.win_banner_visible)
         win.board._animation.setCurrentTime(30)
         win.board.set_animation_speed('fast')
         self.assertFalse(win._win_timer.isActive())
@@ -107,6 +111,100 @@ class CompletionGuiTests(unittest.TestCase):
                     self.assertFalse(win._win_timer.isActive())
                     self.assertFalse(win._win_pending)
                     win._show_win_dialog.assert_not_called()
+
+    def test_board_banner_disappears_after_five_seconds_without_changing_the_game(self):
+        from PySide6.QtTest import QTest
+        win = self.win
+        win.show()
+        win._make_move(0, 0, 1, 1)
+        self.complete_animation()
+        self.app.processEvents()
+        self.assertTrue(win.board.win_banner_visible)
+        self.assertEqual(win.board._win_banner_timer.interval(), 5000)
+        self.assertTrue(win.board._win_banner_timer.isSingleShot())
+        visible = win.board.grab().toImage()
+        positions = win.game.positions
+        steps, elapsed = win.game.steps, win.game.elapsed
+        QTest.qWait(5100)
+        self.assertFalse(win.board.win_banner_visible)
+        self.assertFalse(win.board._win_banner_timer.isActive())
+        hidden = win.board.grab().toImage()
+        self.assertNotEqual(visible, hidden)  # The real painted plaque disappears.
+        self.assertTrue(win.game.finished)
+        self.assertEqual((win.game.positions, win.game.steps, win.game.elapsed), (positions, steps, elapsed))
+        win._show_win_dialog.assert_called_once_with()
+
+    def test_banner_deadline_and_reset_do_not_replay_completed_notification(self):
+        win = self.win
+        with patch('huarongdao.gui.time.monotonic', return_value=100.0):
+            win._make_move(0, 0, 1, 1)
+        self.complete_animation()
+        deadline = win.board._win_banner_deadline
+        self.assertEqual(deadline, 105.0)
+        with patch('huarongdao.gui.time.monotonic', return_value=104.999):
+            win.set_language('zh-TW', persist=False)
+            win.board.update()
+            self.assertTrue(win.board.win_banner_visible)
+            self.assertEqual(win.board._win_banner_deadline, deadline)
+        with patch('huarongdao.gui.time.monotonic', return_value=105.0):
+            self.assertFalse(win.board.win_banner_visible)
+            win.set_language('en', persist=False)
+            self.assertFalse(win.board.win_banner_visible)
+        win._undo()
+        self.assertFalse(win.board._win_banner_timer.isActive())
+        with patch('huarongdao.gui.time.monotonic', return_value=110.0):
+            win._make_move(0, 0, 1, 1)
+            self.assertTrue(win.board.win_banner_visible)
+            self.assertEqual(win.board._win_banner_deadline, 115.0)
+        with patch.object(win, '_confirm_discard', return_value=True):
+            win._restart()
+        self.assertFalse(win.game.finished)
+        self.assertFalse(win.board.win_banner_visible)
+        self.assertFalse(win.board._win_banner_timer.isActive())
+
+    def test_restart_and_import_completed_save_without_celebration(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from huarongdao.core import BOARD_W, index_for_solver_move, shortest_path
+        from huarongdao.gui import MainWindow
+        from huarongdao.model import GameModel
+        from huarongdao.profile_transfer import export_profile, import_profile
+        from huarongdao.progress import Profile, ProgressStore
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            game, profile = GameModel(), Profile()
+            game.select_puzzle('first_arrival')
+            for move in shortest_path(game.positions):
+                piece = index_for_solver_move(game.positions, move)
+                self.assertTrue(game.move(piece, move.target % BOARD_W - move.source % BOARD_W,
+                                          move.target // BOARD_W - move.source // BOARD_W))
+            self.assertTrue(game.finished)
+            profile.record_completion(game)
+            path = root / 'progress.json'
+            ProgressStore(path).save(game, profile)
+            archive = root / 'completed.hrdsave'
+            export_profile(archive, root, game, profile)
+            for _ in range(2):
+                reopened = MainWindow()
+                try:
+                    reopened.enable_progress(root)
+                    reopened.show()
+                    self.app.processEvents()
+                    self.assertTrue(reopened.game.finished)
+                    self.assertEqual(reopened.game.positions, game.positions)
+                    self.assertEqual(reopened.game.steps, game.steps)
+                    self.assertFalse(reopened.board.win_banner_visible)
+                    self.assertFalse(reopened.board._win_banner_timer.isActive())
+                    self.assertFalse(reopened._win_pending)
+                    imported = import_profile(archive, root)
+                    reopened._use_profile(*imported)
+                    self.assertTrue(reopened.game.finished)
+                    self.assertFalse(reopened.board.win_banner_visible)
+                    self.assertFalse(reopened.board._win_banner_timer.isActive())
+                    self.assertFalse(reopened._win_pending)
+                finally:
+                    reopened.close()
 
     def test_real_timer_notifies_once_and_close_cancels(self):
         from PySide6.QtTest import QTest

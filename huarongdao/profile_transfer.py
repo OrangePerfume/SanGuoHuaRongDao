@@ -4,11 +4,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import partial
+from hashlib import sha256
 from itertools import chain
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 from typing import BinaryIO
 from uuid import uuid4
@@ -24,6 +26,7 @@ from .practice_checkins import PracticeCheckins
 from .progress import MAX_BYTES as PROGRESS_BYTES, Profile, ProgressStore
 from .puzzles import PUZZLES
 from .records import RecordStore
+from .storage_io import open_regular_file, regular_or_missing
 
 ARCHIVE_SUFFIX = '.hrdsave'
 _MANIFEST_NAME = 'manifest.json'
@@ -35,6 +38,7 @@ _ACTIVE = 'active-profile'
 _PROGRESS = 'progress.json'
 _PROFILE_NAME = re.compile(r'profile-[a-f0-9]{32}')
 _LABEL_FILE = 'profile-name.txt'
+_ARCHIVED_FILE = 'profile-archived'
 MAX_LABEL_LENGTH = 24
 
 
@@ -59,11 +63,15 @@ def _check_imported_directory(root: Path, directory: Path) -> None:
 
 def active_record_directory(root: Path) -> Path:
     """The original records are active whenever there is no import marker."""
+    marker = root / _ACTIVE
     try:
-        with (root / _ACTIVE).open('rb') as stream:
-            stored = stream.read(128)
+        mode = marker.lstat().st_mode
     except FileNotFoundError:
         return root
+    if not stat.S_ISREG(mode):
+        raise ValueError('Invalid active profile marker')
+    with open_regular_file(marker) as stream:
+        stored = stream.read(128)
     if not stored.endswith(b'\n'):
         raise ValueError('Invalid active profile')
     name = stored[:-1].decode('ascii')
@@ -96,7 +104,7 @@ def _iter_profiles(root: Path, current: Path | None) -> Iterator[tuple[Path, dat
 
 
 def has_local_profiles(root: Path, current: Path | None) -> bool:
-    """The statistics window only needs to know whether to offer switching."""
+    """Check for another available local record without loading its board."""
     return next(_iter_profiles(root, current), None) is not None
 
 
@@ -107,6 +115,18 @@ def local_profiles(root: Path, current: Path | None) -> list[tuple[Path, datetim
     return choices
 
 
+def profile_archived(directory: Path) -> bool:
+    """A local-only marker hides a record without moving or changing its data."""
+    path = directory / _ARCHIVED_FILE
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise ValueError('Invalid archive marker')
+    return True
+
+
 @dataclass(frozen=True)
 class LocalProfilePreview:
     store: ProgressStore
@@ -115,6 +135,7 @@ class LocalProfilePreview:
     name: str
     modified_ns: int
     legacy_scores: dict[str, dict[str, int]]
+    archived: bool
 
     @property
     def modified(self) -> datetime:
@@ -126,12 +147,15 @@ class LocalProfilePreview:
         path = _local_progress(root, directory)
         if (path != self.store.path or path.stat().st_mtime_ns != self.modified_ns
                 or profile_label(directory) != self.name
+                or profile_archived(directory) != self.archived
                 or Profile.read_legacy_scores(directory) != self.legacy_scores
                 or not self.store.matches_loaded_file()):
             raise ValueError('The selected record changed after preview')
 
     def activate(self, root: Path) -> None:
         self.verify(root)
+        if self.archived:
+            raise ValueError('Restore the archived record before switching')
         _set_active_directory(root, self.store.path.parent)
 
 
@@ -143,7 +167,8 @@ def preview_local_profile(root: Path, directory: Path) -> LocalProfilePreview:
     scores = profile.import_legacy_scores(directory)
     if store.path.stat().st_mtime_ns != modified_ns:
         raise ValueError('The selected save changed while loading')
-    return LocalProfilePreview(store, profile, game, profile_label(directory), modified_ns, scores)
+    return LocalProfilePreview(store, profile, game, profile_label(directory), modified_ns, scores,
+                               profile_archived(directory))
 
 
 def load_local_profile(root: Path, directory: Path) -> tuple[ProgressStore, Profile, GameModel]:
@@ -160,6 +185,7 @@ def _atomic_file(path: Path):
             yield stream
             stream.flush()
             os.fsync(stream.fileno())
+        regular_or_missing(path)
         os.replace(temp, path)
         temp = None
     finally:
@@ -170,7 +196,9 @@ def _atomic_file(path: Path):
 def _set_active_directory(root: Path, directory: Path) -> None:
     if directory == root:
         # V1.2.0 and earlier use the absence of a marker for the original save.
-        (root / _ACTIVE).unlink(missing_ok=True)
+        marker = root / _ACTIVE
+        regular_or_missing(marker)
+        marker.unlink(missing_ok=True)
     else:
         with _atomic_file(root / _ACTIVE) as stream:
             stream.write(f'{directory.name}\n'.encode('ascii'))
@@ -189,7 +217,7 @@ def profile_label(directory: Path) -> str:
     try:
         if path.is_symlink() or not path.is_file():
             return ''
-        with path.open('rb') as stream:
+        with open_regular_file(path) as stream:
             raw = stream.read(MAX_LABEL_LENGTH * 4 + 1)
         if len(raw) > MAX_LABEL_LENGTH * 4:
             return ''
@@ -198,17 +226,60 @@ def profile_label(directory: Path) -> str:
         return ''
 
 
+def local_profile_metadata(root: Path, directory: Path) -> tuple[str, bool]:
+    """Read list metadata only after checking the cached directory is still local."""
+    _local_progress(root, directory)
+    return profile_label(directory), profile_archived(directory)
+
+
+def _write_profile_label(directory: Path, label: str, *, verify: Callable[[], None] | None = None) -> None:
+    if verify is not None:
+        verify()
+    path = directory / _LABEL_FILE
+    if not label:
+        regular_or_missing(path)
+        path.unlink(missing_ok=True)
+        return
+    with _atomic_file(path) as stream:
+        stream.write(label.encode('utf-8'))
+        if verify is not None:
+            verify()
+
+
 def rename_profile(root: Path, directory: Path, text: str) -> None:
     """Only the window holding the root lock can rename its active record."""
     label = normalize_profile_label(text)
     if directory != active_record_directory(root):
         raise ValueError('The active record has changed')
-    path = directory / _LABEL_FILE
-    if not label:
-        path.unlink(missing_ok=True)
+    _write_profile_label(directory, label)
+
+
+def rename_local_profile(root: Path, preview: LocalProfilePreview, text: str) -> None:
+    """Rename the exact previewed record under the root lock; never activate it."""
+    label = normalize_profile_label(text)
+    _write_profile_label(preview.store.path.parent, label, verify=partial(preview.verify, root))
+
+
+def set_local_profile_archived(root: Path, preview: LocalProfilePreview, archived: bool) -> None:
+    """Change only the local visibility marker, under the root write lock."""
+    directory = preview.store.path.parent
+
+    def verify() -> None:
+        preview.verify(root)
+        if archived and directory == active_record_directory(root):
+            raise ValueError('The current record cannot be archived')
+
+    verify()
+    if archived == preview.archived:
         return
-    with _atomic_file(path) as stream:
-        stream.write(label.encode('utf-8'))
+    path = directory / _ARCHIVED_FILE
+    if archived:
+        with _atomic_file(path) as stream:
+            stream.write(b'1\n')
+            verify()
+    else:
+        # Do not touch the board or any score files when restoring visibility.
+        path.unlink()
 
 
 def activate_local_profile(root: Path, store: ProgressStore) -> None:
@@ -216,6 +287,8 @@ def activate_local_profile(root: Path, store: ProgressStore) -> None:
     directory = store.path.parent
     if store.path != _local_progress(root, directory) or not store.matches_loaded_file():
         raise ValueError('The selected save has changed')
+    if profile_archived(directory):
+        raise ValueError('Restore the archived record before switching')
     _set_active_directory(root, directory)
 
 
@@ -271,7 +344,7 @@ def _stage_snapshot(directory: Path, folder: Path, game: GameModel, profile: Pro
             continue
         if not path.is_file() or path.is_symlink():
             raise ValueError('Invalid local record path')
-        with path.open('rb') as record:
+        with open_regular_file(path) as record:
             data = record.read(_MAX_RECORD_BYTES + 1)
         total_bytes += len(data)
         staged = folder / path.name
@@ -279,7 +352,7 @@ def _stage_snapshot(directory: Path, folder: Path, game: GameModel, profile: Pro
         if len(data) > _MAX_RECORD_BYTES or total_bytes > _MAX_ARCHIVE_BYTES or len(records) + 1 > _MAX_ENTRIES:
             raise ValueError('Backup exceeds storage limits')
         _write_staged_record(staged, data, durable=durable)
-        with staged.open('rb') as record:
+        with open_regular_file(staged) as record:
             if record.read(len(data) + 1) != data:
                 raise OSError('Incomplete local record copy')
         reader()
@@ -315,16 +388,50 @@ def _verify_export(stream: BinaryIO, records: list[Path]) -> None:
                 raise ValueError('Backup entries differ from the original')
             for path in records:
                 data = package.read(path.name)
-                with path.open('rb') as staged:
+                with open_regular_file(path) as staged:
                     if staged.read(len(data) + 1) != data:
                         raise ValueError('Backup content differs from the original')
     except (BadZipFile, RuntimeError, EOFError, DeflateError) as exc:
         raise ValueError('Could not verify backup') from exc
 
 
-def export_profile(destination: Path, directory: Path, game: GameModel, profile: Profile) -> None:
+def _side_record_fingerprints(records: list[Path]) -> dict[str, bytes]:
+    """Remember validated side records even if legacy score mirrors are later synced."""
+    fingerprints = {}
+    for path in records:
+        if path.name == _PROGRESS:
+            continue
+        with open_regular_file(path) as stream:
+            data = stream.read(_MAX_RECORD_BYTES + 1)
+        if len(data) > _MAX_RECORD_BYTES:
+            raise ValueError('Staged record exceeds storage limits')
+        fingerprints[path.name] = sha256(data).digest()
+    return fingerprints
+
+
+def _verify_local_side_records(directory: Path, fingerprints: dict[str, bytes]) -> None:
+    """Reject changes to known side records while a saved record is being exported."""
+    remaining = dict(fingerprints)
+    readers = _record_readers(directory)
+    for path in directory.iterdir():
+        if _record_reader(directory, readers, path.name) is None:
+            continue
+        expected = remaining.pop(path.name, None)
+        if expected is None or path.is_symlink() or not path.is_file():
+            raise ValueError('Local record list changed during export')
+        with open_regular_file(path) as source:
+            if sha256(source.read(_MAX_RECORD_BYTES + 1)).digest() != expected:
+                raise ValueError('Local record content changed during export')
+    if remaining:
+        raise ValueError('Local records disappeared during export')
+
+
+def _export_snapshot(destination: Path, directory: Path, game: GameModel, profile: Profile,
+                     *, verify_source: Callable[[], None] | None = None) -> None:
     if destination.suffix.lower() != ARCHIVE_SUFFIX:
         raise ValueError('Invalid backup file extension')
+    if verify_source is not None:
+        verify_source()
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         snapshot, records = _stage_snapshot(directory, folder, game, profile, durable=False)
@@ -335,6 +442,19 @@ def export_profile(destination: Path, directory: Path, game: GameModel, profile:
                 for path in sorted(records):
                     package.write(path, path.name)
             _verify_export(stream, records)
+            if verify_source is not None:
+                _verify_local_side_records(directory, _side_record_fingerprints(records))
+                verify_source()
+
+
+def export_profile(destination: Path, directory: Path, game: GameModel, profile: Profile) -> None:
+    _export_snapshot(destination, directory, game, profile)
+
+
+def export_local_profile(destination: Path, root: Path, preview: LocalProfilePreview) -> None:
+    """Back up a selected, saved board without activating it or saving the live game."""
+    _export_snapshot(destination, preview.store.path.parent, preview.game, preview.profile,
+                     verify_source=partial(preview.verify, root))
 
 
 def _write_staged_record(path: Path, data: bytes, *, durable: bool = True) -> None:
@@ -345,10 +465,17 @@ def _write_staged_record(path: Path, data: bytes, *, durable: bool = True) -> No
             os.fsync(stream.fileno())
 
 
+def _write_verified_record(path: Path, data: bytes, *, durable: bool = True) -> None:
+    _write_staged_record(path, data, durable=durable)
+    with open_regular_file(path) as stream:
+        if stream.read(len(data) + 1) != data:
+            raise OSError('Staged record differs from the imported data')
+
+
 def _stage_archive(source: Path, folder: Path) -> dict[str, int]:
     readers = _record_readers(folder)
     record_counts = {}
-    with source.open('rb') as stream:
+    with open_regular_file(source, follow_symlinks=True) as stream:
         if os.fstat(stream.fileno()).st_size > _MAX_ARCHIVE_BYTES + 2 * 1024 * 1024:
             raise ValueError('Backup file too large')
         with ZipFile(stream) as package:
@@ -357,26 +484,27 @@ def _stage_archive(source: Path, folder: Path) -> dict[str, int]:
                 reader = None if name == _PROGRESS else _record_reader(folder, readers, name)
                 if name != _PROGRESS and reader is None:
                     raise ValueError('Unknown backup member')
-                _write_staged_record(folder / name, package.read(entry))
+                _write_verified_record(folder / name, package.read(entry))
                 if reader is not None:
                     record_counts[name] = len(reader() or ())
     return record_counts
 
 
-def import_profile(source: Path, root: Path, *, confirm: Callable[[ImportPreview], bool] | None = None
+def import_profile(source: Path, root: Path, *, confirm: Callable[[ImportPreview], bool] | None = None,
+                   activate: bool = True,
                    ) -> tuple[ProgressStore, Profile, GameModel] | None:
     """Validate first and publish the profile after confirmation under the write lock."""
     def prepare(folder: Path) -> dict[str, int]:
         if source.suffix.lower() == '.json':
-            with source.open('rb') as stream:
+            with open_regular_file(source, follow_symlinks=True) as stream:
                 raw = stream.read(PROGRESS_BYTES + 1)
             if len(raw) > PROGRESS_BYTES:
                 raise ValueError('Legacy save too large')
-            _write_staged_record(folder / _PROGRESS, raw)
+            _write_verified_record(folder / _PROGRESS, raw)
             return {}
         return _stage_archive(source, folder)
 
-    return _create_profile(root, prepare, confirm=confirm)
+    return _create_profile(root, prepare, confirm=confirm, activate=activate)
 
 
 def save_profile_copy(root: Path, directory: Path, game: GameModel, profile: Profile,
@@ -387,9 +515,10 @@ def save_profile_copy(root: Path, directory: Path, game: GameModel, profile: Pro
         raise ValueError('The active record has changed')
 
     def prepare(folder: Path) -> dict[str, int]:
-        _stage_snapshot(directory, folder, game, profile, durable=True)
+        snapshot, _ = _stage_snapshot(directory, folder, game, profile, durable=True)
+        snapshot.verify_saved_snapshot()
         if label:
-            _write_staged_record(folder / _LABEL_FILE, label.encode('utf-8'))
+            _write_verified_record(folder / _LABEL_FILE, label.encode('utf-8'))
         return {}
 
     result = _create_profile(root, prepare, expected_active=directory)
@@ -397,16 +526,85 @@ def save_profile_copy(root: Path, directory: Path, game: GameModel, profile: Pro
     return result
 
 
+def copy_local_profile(root: Path, preview: LocalProfilePreview, name: str) -> Path:
+    """Create an independent copy of a previously saved board without activating it."""
+    label = normalize_profile_label(name)
+    directory = preview.store.path.parent
+    preview.verify(root)
+    fingerprints: dict[str, bytes] = {}
+
+    def prepare(folder: Path) -> dict[str, int]:
+        snapshot, records = _stage_snapshot(directory, folder, preview.game, preview.profile, durable=True)
+        snapshot.verify_saved_snapshot()
+        fingerprints.update(_side_record_fingerprints(records))
+        _verify_local_side_records(directory, fingerprints)
+        preview.verify(root)
+        if label:
+            _write_verified_record(folder / _LABEL_FILE, label.encode('utf-8'))
+        return {}
+
+    def verify_source() -> None:
+        _verify_local_side_records(directory, fingerprints)
+        preview.verify(root)
+
+    result = _create_profile(root, prepare, activate=False, before_publish=verify_source)
+    assert result is not None
+    return result[0].path.parent
+
+
+def _staged_fingerprints(folder: Path) -> dict[str, bytes]:
+    """Check the complete, bounded staging directory, including the board and local name."""
+    readers = _record_readers(folder)
+    fingerprints = {}
+    total_bytes = len(_MANIFEST)
+    archive_count = 1  # Manifest is included in the portable archive, the local name is not.
+    for path in folder.iterdir():
+        name = path.name
+        if name not in (_PROGRESS, _LABEL_FILE) and _record_reader(folder, readers, name) is None:
+            raise ValueError('Unexpected staged file')
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError('Invalid staged file')
+        limit = PROGRESS_BYTES if name == _PROGRESS else _MAX_RECORD_BYTES
+        if name == _LABEL_FILE:
+            limit = MAX_LABEL_LENGTH * 4
+        with open_regular_file(path) as stream:
+            data = stream.read(limit + 1)
+        if name != _LABEL_FILE:
+            total_bytes += len(data)
+            archive_count += 1
+        if len(data) > limit or total_bytes > _MAX_ARCHIVE_BYTES or archive_count > _MAX_ENTRIES:
+            raise ValueError('Staged profile exceeds storage limits')
+        fingerprints[name] = sha256(data).digest()
+    if _PROGRESS not in fingerprints:
+        raise ValueError('Missing staged board')
+    return fingerprints
+
+
+def _verify_profile_publication(folder: Path, before: dict[str, bytes], profile: Profile) -> None:
+    """Allow only the intended legacy score mirror updates after validation."""
+    after = _staged_fingerprints(folder)
+    mirrors = {RecordStore.for_puzzle(folder, puzzle).path.name for puzzle in PUZZLES}
+    if ({name: digest for name, digest in before.items() if name not in mirrors}
+            != {name: digest for name, digest in after.items() if name not in mirrors}):
+        raise ValueError('Staged records changed before publication')
+    expected_mirrors = {RecordStore.for_puzzle(folder, puzzle).path.name for puzzle in profile.best_scores}
+    if (set(after) & mirrors != expected_mirrors
+            or Profile.read_legacy_scores(folder) != profile.best_scores):
+        raise ValueError('Staged best scores differ from the preview')
+
+
 def _create_profile(root: Path, prepare: Callable[[Path], dict[str, int]], *,
                     confirm: Callable[[ImportPreview], bool] | None = None,
-                    expected_active: Path | None = None) -> tuple[ProgressStore, Profile, GameModel] | None:
+                    expected_active: Path | None = None, activate: bool = True,
+                    before_publish: Callable[[], None] | None = None) -> tuple[ProgressStore, Profile, GameModel] | None:
     # Never expose an incomplete record in the switcher.
     profile_id = uuid4().hex
     folder = root / f'.import-{profile_id}'
     folder.mkdir()
-    activated = False
+    published = False
     try:
         record_counts = prepare(folder)
+        fingerprints = _staged_fingerprints(folder)
         store = ProgressStore(folder / _PROGRESS)
         game = GameModel()
         profile = store.load(game, require_file=True)
@@ -422,16 +620,25 @@ def _create_profile(root: Path, prepare: Callable[[Path], dict[str, int]], *,
             )
             if not confirm(preview):
                 return None
+            if _staged_fingerprints(folder) != fingerprints:
+                raise ValueError('Staged records changed while awaiting confirmation')
         profile.sync_legacy_scores(folder)
         if expected_active is not None and active_record_directory(root) != expected_active:
             raise ValueError('The active record has changed')
-        folder = folder.rename(root / f'profile-{profile_id}')
+        if before_publish is not None:
+            before_publish()
+        _verify_profile_publication(folder, fingerprints, profile)
+        target = root / f'profile-{profile_id}'
+        if target.exists() or target.is_symlink():
+            raise ValueError('Profile identifier already exists')
+        folder = folder.rename(target)
         store.path = folder / _PROGRESS
-        _set_active_directory(root, folder)
-        activated = True
+        if activate:
+            _set_active_directory(root, folder)
+        published = True
     except (OSError, ValueError, BadZipFile, RuntimeError, EOFError, DeflateError) as exc:
         raise ValueError('Could not create profile') from exc
     finally:
-        if not activated:
+        if not published:
             shutil.rmtree(folder, ignore_errors=True)
     return store, profile, game

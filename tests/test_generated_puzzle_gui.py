@@ -61,6 +61,7 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                         index = index_for_solver_move(window.game.positions, move)
                         window._make_move(index, move.target % BOARD_W - move.source % BOARD_W,
                                           move.target // BOARD_W - move.source // BOARD_W, 1)
+                    self.assertTrue(window.board.win_banner_visible)
                     window.board.clear_animation()
                     self.app.processEvents()
                     self.assertEqual(window.challenge.status, 'success')
@@ -115,7 +116,9 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                                 practice.move((index,), move.target % BOARD_W - move.source % BOARD_W,
                                               move.target // BOARD_W - move.source // BOARD_W, 1)
                             self.assertTrue(practice.game.finished)
+                            self.assertTrue(practice.board.win_banner_visible)
                             practice.reject()
+                            self.assertFalse(practice.board._win_banner_timer.isActive())
                             return practice.result()
 
                         with patch.object(window, '_exec_preferences_dialog', side_effect=complete_practice) as opened:
