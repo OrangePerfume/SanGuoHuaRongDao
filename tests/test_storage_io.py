@@ -55,7 +55,7 @@ class RegularStorageTests(unittest.TestCase):
             scores.path.mkdir()
             self.assertEqual(scores.load(), {})
             with self.assertRaises(OSError):
-                scores.update_best(100, 60)
+                scores.update_best(116, 60)
             self.assertTrue(scores.path.is_dir())
             campaign = CampaignRecords(root, 'standard')
             challenge = ChallengeRecords(root, next(iter(challenge_specs())))

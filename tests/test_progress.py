@@ -193,6 +193,7 @@ class ProgressTests(unittest.TestCase):
                 i = index_for_solver_move(game.positions, move)
                 game.move(i, move.target % 4 - move.source % 4, move.target // 4 - move.source // 4)
                 clock.now += 1
+                profile.add(game.puzzle_id, 'moves')
             self.assertTrue(profile.record_completion(game))
             self.assertTrue(profile.remember_best(game.puzzle_id, game.steps, int(game.elapsed)))
             store = ProgressStore(root / 'progress.json')

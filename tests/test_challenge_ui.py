@@ -9,7 +9,7 @@ from unittest.mock import patch
 from huarongdao.challenge import ChallengeSpec, ChallengeSession, DailyChallengeSpec
 from huarongdao.challenge_records import ChallengeRecords
 from huarongdao.challenge_ui import (
-    PreparationClock, archive_invalid_record, daily_streaks, read_challenge_overview, read_daily_overview,
+    PreparationClock, archive_invalid_record, daily_streaks, invalid_record_version, read_challenge_overview, read_daily_overview,
 )
 from huarongdao.core import shortest_path, index_for_solver_move
 
@@ -110,3 +110,39 @@ class ChallengePresentationTests(unittest.TestCase):
                     archive_invalid_record(store)
             self.assertEqual(store.path.read_bytes(), b'original')
             self.assertEqual(list(Path(td).iterdir()), [store.path])
+
+
+    def test_recovery_refuses_a_different_or_repaired_file_after_confirmation(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            store = ChallengeRecords(root, ChallengeSpec('classic', 'time', 'extreme'))
+            store.path.write_bytes(b'original invalid')
+            confirmed = invalid_record_version(store)
+            self.assertIsNotNone(confirmed)
+            for replacement in (b'different invalid record', json.dumps({
+                    **store._identity(), 'steps': 116, 'milliseconds': 1000}).encode()):
+                store.path.write_bytes(replacement)
+                with self.assertRaises(OSError):
+                    archive_invalid_record(store, expected=confirmed)
+                self.assertEqual(store.path.read_bytes(), replacement)
+                self.assertEqual(list(root.iterdir()), [store.path])
+
+    def test_recovery_rechecks_version_after_backup_directory_creation(self):
+        import tempfile
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            store = ChallengeRecords(root, ChallengeSpec('classic', 'time', 'extreme'))
+            store.path.write_bytes(b'original invalid record')
+            confirmed = invalid_record_version(store)
+            real_mkdtemp = tempfile.mkdtemp
+
+            def changed(**kwargs):
+                folder = real_mkdtemp(**kwargs)
+                store.path.write_bytes(b'outside replacement')
+                return folder
+
+            with patch('huarongdao.challenge_ui.tempfile.mkdtemp', side_effect=changed):
+                with self.assertRaises(OSError):
+                    archive_invalid_record(store, expected=confirmed)
+            self.assertEqual(store.path.read_bytes(), b'outside replacement')
+            self.assertEqual(list(root.iterdir()), [store.path])

@@ -10,6 +10,7 @@ from typing import Callable, ClassVar
 from .core import BOARD_H, PIECES, shifted_group, won
 from .generated_puzzles import DAILY_RULE_VERSION, daily_puzzle, difficulty_for_steps
 from .model import GameModel
+from .replay import MAX_REPLAY_ACTIONS, encode_action, encode_replay
 from .puzzles import DEFAULT_PUZZLE, DIFFICULTIES, PUZZLES, Puzzle
 
 # Legacy modes remain the V0.10 UI contract until the new UI is integrated.
@@ -108,6 +109,7 @@ class ChallengeResult:
     steps: int
     milliseconds: int
     positions: tuple[int, ...]
+    replay: str | None = None
 
 
 def stars_for(spec: ChallengeSpec | DailyChallengeSpec, steps: int, milliseconds: int) -> int:
@@ -146,6 +148,7 @@ class ChallengeSession:
         self._start = self._now()
         self._last = self._start
         self._result: ChallengeResult | None = None
+        self._moves: bytearray | None = bytearray()
 
     def _now(self) -> int:
         return round(self._clock() * _NS)
@@ -196,8 +199,11 @@ class ChallengeSession:
 
     def _finish(self, status: ChallengeStatus, now: int) -> None:
         if self._result is None:
+            evidence = (encode_replay(self._moves) if status == ChallengeStatus.SUCCESS
+                        and self._moves else None)
             self._result = ChallengeResult(self.spec, status, self._steps,
-                                           (now - self._start) // 1_000_000, self._positions)
+                                           (now - self._start) // 1_000_000, self._positions, evidence)
+            self._moves = None
 
     def _projection_matches(self) -> bool:
         g = self._game
@@ -249,6 +255,12 @@ class ChallengeSession:
             now = self._sample()
             if self._check(now) != ChallengeStatus.ACTIVE:
                 break
+            if self._moves is not None:
+                if len(self._moves) >= 2 * MAX_REPLAY_ACTIONS:
+                    # Long attempts remain playable, without unbounded memory.
+                    self._moves = None
+                else:
+                    self._moves.extend(encode_action(indices, dx, dy))
             self._positions, self._steps = after, self._steps + len(indices)
             self._game.positions, self._game.steps = self._positions, self._steps
             moved += 1

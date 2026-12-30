@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import date
 import os
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -27,20 +28,46 @@ class PreparationClock:
         return 0.0 if self.anchor is None else max(0.0, self.clock() - self.anchor)
 
 
-def archive_invalid_record(store: ChallengeRecords) -> Path | None:
-    """Caller holds the single writer lock. Never archive a valid/unreadable file."""
+def invalid_record_version(store: ChallengeRecords) -> tuple[int, ...] | None:
+    """Identify the exact invalid regular file shown in a recovery confirmation."""
+    def version():
+        try:
+            info = store.path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError('The challenge record is not a regular file')
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    before = version()
+    if before is None:
+        return None
     try:
         store.load()
     except InvalidChallengeRecord:
-        folder = Path(tempfile.mkdtemp(prefix='challenge-backup-', dir=store.path.parent))
-        backup = folder / store.path.name
-        try:
-            os.replace(store.path, backup)
-        except OSError:
-            folder.rmdir()
-            raise
-        return backup
+        if version() == before:
+            return before
+        raise OSError('Challenge record changed during validation')
     return None
+
+
+def archive_invalid_record(store: ChallengeRecords, *, expected: tuple[int, ...] | None = None) -> Path | None:
+    """Caller holds the single writer lock. Archive only the confirmed invalid version."""
+    version = invalid_record_version(store)
+    if expected is not None and expected != version:
+        raise OSError('Challenge record changed during recovery confirmation')
+    if version is None:
+        return None
+    folder = Path(tempfile.mkdtemp(prefix='challenge-backup-', dir=store.path.parent))
+    backup = folder / store.path.name
+    try:
+        if invalid_record_version(store) != version:
+            raise OSError('Challenge record changed before recovery')
+        os.replace(store.path, backup)
+    except OSError:
+        folder.rmdir()
+        raise
+    return backup
 
 
 def read_challenge_overview(directory):

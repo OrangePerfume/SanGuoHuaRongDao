@@ -10,6 +10,7 @@ from .challenge import challenge_specs, stars_for, DIFFICULTIES
 from .challenge_records import ChallengeRecords
 from .puzzles import PUZZLES
 from .records import RecordStore
+from .progress import Profile
 from .campaign import CampaignRecords
 
 
@@ -39,6 +40,7 @@ _IDS = frozenset(a.id for a in ACHIEVEMENTS)
 
 def achievement_progress(profile, directory):
     """Read verified best records; do not invent historical behavior counts."""
+    profile = Profile.from_data(profile.stats, profile.best_scores, profile.fastest_seconds, profile.best_replays)
     wins = sum(r['wins'] for r in profile.stats.values())
     solved = {p for p in PUZZLES if profile.stats[p]['wins'] or
               profile.best_scores.get(p, {}).get('steps', 0) >= PUZZLES[p].minimum_steps}
@@ -68,6 +70,20 @@ def achievement_progress(profile, directory):
                 hundred_wins=wins, campaign=campaign)
 
 
+def supported_achievement_ids(progress):
+    """Achievements corroborated by the current counters and valid-format scores.
+
+    This is local consistency, not proof of genuine human play.
+    """
+    return frozenset(a.id for a in ACHIEVEMENTS if progress[a.id] >= a.target)
+
+
+def partition_unlocks(unlocked, progress):
+    """Keep historical flags, but do not count unsupported flags as corroborated."""
+    supported = unlocked & supported_achievement_ids(progress)
+    return supported, unlocked - supported
+
+
 def _unique(pairs):
     result = {}
     for key, value in pairs:
@@ -82,11 +98,19 @@ class AchievementStore:
     def __init__(self, directory):
         self.path = Path(directory) / 'achievements-v1.json'
 
-    def load(self):
+    def _read_raw(self):
         try:
             with open_regular_file(self.path) as src:
-                raw = src.read(4097)
+                return src.read(4097)
         except FileNotFoundError:
+            return None
+
+    def load(self):
+        return self._parse(self._read_raw())
+
+    @staticmethod
+    def _parse(raw):
+        if raw is None:
             return frozenset()
         if len(raw) > 4096:
             raise ValueError('Achievement file too large')
@@ -103,9 +127,10 @@ class AchievementStore:
         return frozenset(data['unlocked'])
 
     def update(self, profile):
-        before = self.load()  # Preserve corrupt or unknown files.
+        original = self._read_raw()
+        before = self._parse(original)  # Preserve corrupt or unknown files.
         progress = achievement_progress(profile, self.path.parent)
-        after = before | {a.id for a in ACHIEVEMENTS if progress[a.id] >= a.target}
+        after = before | supported_achievement_ids(progress)
         if after == before:
             return before, frozenset()
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,6 +143,8 @@ class AchievementStore:
                 dst.flush()
                 os.fsync(dst.fileno())
             regular_or_missing(self.path)
+            if self._read_raw() != original:
+                raise OSError('Achievement file changed during write')
             os.replace(tmp, self.path)
         finally:
             if tmp is not None:

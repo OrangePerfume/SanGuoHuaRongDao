@@ -56,3 +56,34 @@ class PracticeCheckinsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     store.load_days(date(2025, 3, 1))
                 self.assertEqual(month.read_bytes(), bad)
+
+
+    def test_duplicate_json_fields_are_rejected_and_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = PracticeCheckins(root)
+            path = store._path(2025, 2)
+            for raw in (b'{"schema":1,"schema":1,"month":"2025-02","days":[1]}',
+                        b'{"schema":1,"month":"2025-02","days":[1],"days":[2]}'):
+                path.write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    store.load_month(2025, 2)
+                with self.assertRaises(ValueError):
+                    store.mark(date(2025, 2, 3))
+                self.assertEqual(path.read_bytes(), raw)
+
+    def test_external_month_change_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = PracticeCheckins(root)
+            store.mark(date(2025, 2, 1))
+            path = store._path(2025, 2)
+            changed = b'{"schema":1,"month":"2025-02","days":[1,3]}'
+            with patch('huarongdao.practice_checkins.regular_or_missing',
+                       side_effect=lambda target: target.write_bytes(changed)):
+                with self.assertRaises(OSError):
+                    store.mark(date(2025, 2, 2))
+            self.assertEqual(path.read_bytes(), changed)
+            self.assertEqual(list(root.iterdir()), [path])
+            self.assertTrue(store.mark(date(2025, 2, 2)))
+            self.assertEqual(store.load_month(2025, 2), {1, 2, 3})

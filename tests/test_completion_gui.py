@@ -180,6 +180,7 @@ class CompletionGuiTests(unittest.TestCase):
                 self.assertTrue(game.move(piece, move.target % BOARD_W - move.source % BOARD_W,
                                           move.target // BOARD_W - move.source // BOARD_W))
             self.assertTrue(game.finished)
+            profile.add(game.puzzle_id, 'moves', game.steps)
             profile.record_completion(game)
             path = root / 'progress.json'
             ProgressStore(path).save(game, profile)

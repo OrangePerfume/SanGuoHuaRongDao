@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from .core import BOARD_W, BOARD_H, PIECES, shifted_group, valid, won
 from .model import GameModel
 from .puzzles import PUZZLES
-from .records import RecordStore, _valid_score
+from .records import RecordStore, _unique_fields, _valid_score
+from .replay import InvalidReplay, classic_replay, verify_replay
 from .storage_io import open_regular_file
 
 SCHEMA = 1
@@ -140,10 +141,11 @@ class Profile:
 
     best_scores: dict[str, dict[str, int]] = field(default_factory=dict)
     fastest_seconds: dict[str, int] = field(default_factory=dict)
+    best_replays: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_data(cls, data: object, best_scores: object = None,
-                  fastest_seconds: object = None) -> Profile:
+                  fastest_seconds: object = None, best_replays: object = None) -> Profile:
         if not isinstance(data, dict) or set(data) != set(PUZZLES):
             raise InvalidProgress('Invalid statistics puzzle keys')
         values = {}
@@ -151,15 +153,23 @@ class Profile:
             if not isinstance(row, dict) or set(row) not in (set(COUNTERS), set(LEGACY_COUNTERS)):
                 raise InvalidProgress('Invalid statistics counters')
             values[puzzle] = {key: _counter(row.get(key, 0)) for key in COUNTERS}
-            if max(row['unassisted_wins'], row['optimal_wins']) > row['wins']:
+            if not 0 <= row['optimal_wins'] <= row['unassisted_wins'] <= row['wins']:
                 raise InvalidProgress('Invalid completion counts')
+            # Cumulative moves are recorded even if the attempt is later undone.
+            # Respect saturation of the existing counters and old score-only
+            # files (which never fabricate cumulative wins).
+            if row['moves'] < min(MAX_COUNTER, row['wins'] * PUZZLES[puzzle].minimum_steps):
+                raise InvalidProgress('Insufficient cumulative moves for recorded wins')
+            if row['undos'] > row['moves']:
+                raise InvalidProgress('Invalid cumulative undo count')
         profile = cls(values)
         if best_scores is not None:
             if not isinstance(best_scores, dict) or not set(best_scores) <= set(PUZZLES):
                 raise InvalidProgress('Invalid best score keys')
             for puzzle, score in best_scores.items():
                 if (not isinstance(score, dict) or set(score) != {'steps', 'seconds'}
-                        or not _valid_score(score['steps'], score['seconds'])):
+                        or not _valid_score(score['steps'], score['seconds'],
+                                            minimum_steps=PUZZLES[puzzle].minimum_steps)):
                     raise InvalidProgress('Invalid best score')
                 profile.best_scores[puzzle] = dict(score)
         if fastest_seconds is not None:
@@ -169,15 +179,36 @@ class Profile:
                 if not values[puzzle]['wins'] or _counter(seconds) > MAX_ELAPSED:
                     raise InvalidProgress('Invalid fastest time')
                 profile.fastest_seconds[puzzle] = seconds
+        if best_replays is not None:
+            if not isinstance(best_replays, dict) or not set(best_replays) <= set(profile.best_scores):
+                raise InvalidProgress('Invalid best replay keys')
+            for puzzle, replay in best_replays.items():
+                try:
+                    verify_replay(PUZZLES[puzzle], replay, profile.best_scores[puzzle]['steps'])
+                except InvalidReplay as exc:
+                    raise InvalidProgress('Invalid best score replay') from exc
+                profile.best_replays[puzzle] = replay
         return profile
 
-    def remember_best(self, puzzle: str, steps: int, seconds: int) -> bool:
-        if puzzle not in PUZZLES or not _valid_score(steps, seconds):
+    def remember_best(self, puzzle: str, steps: int, seconds: int, *,
+                      replay: str | None = None) -> bool:
+        if puzzle not in PUZZLES or not _valid_score(steps, seconds, minimum_steps=PUZZLES[puzzle].minimum_steps):
             raise InvalidProgress('Invalid best score')
+        if replay is not None:
+            try:
+                verify_replay(PUZZLES[puzzle], replay, steps)
+            except InvalidReplay as exc:
+                raise InvalidProgress('Invalid best score replay') from exc
         old = self.best_scores.get(puzzle)
         if old and (steps, seconds) >= (old['steps'], old['seconds']):
+            if (steps, seconds) == (old['steps'], old['seconds']) and replay is not None:
+                self.best_replays.setdefault(puzzle, replay)
             return False
         self.best_scores[puzzle] = {'steps': steps, 'seconds': seconds}
+        if replay is None:
+            self.best_replays.pop(puzzle, None)  # A better legacy score cannot inherit an unrelated path.
+        else:
+            self.best_replays[puzzle] = replay
         return True
 
     @staticmethod
@@ -204,7 +235,12 @@ class Profile:
         row[key] = min(MAX_COUNTER, row[key] + amount)
 
     def record_completion(self, game: GameModel) -> bool:
-        if not game.finished or game.completion_recorded:
+        if (not game.finished or game.completion_recorded or game.puzzle_id not in PUZZLES
+                or game.steps < PUZZLES[game.puzzle_id].minimum_steps):
+            return False
+        try:
+            classic_replay(game)
+        except InvalidReplay:
             return False
         game.completion_recorded = True
         self.add(game.puzzle_id, 'wins')
@@ -239,10 +275,10 @@ class ProgressStore:
         if len(raw) > MAX_BYTES:
             raise InvalidProgress('Progress file too large')
         try:
-            data = json.loads(raw.decode('utf-8'))
+            data = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields)
             if not isinstance(data, dict) or type(data.get('schema')) is not int or data['schema'] != SCHEMA:
                 raise InvalidProgress('Unsupported progress schema')
-            profile = Profile.from_data(data.get('stats'), data.get('best_scores'), data.get('fastest_seconds'))
+            profile = Profile.from_data(data.get('stats'), data.get('best_scores'), data.get('fastest_seconds'), data.get('best_replays'))
             restore_snapshot(game, data.get('active'))
             self._last_raw = raw
             self._expect_missing = False
@@ -347,8 +383,9 @@ class ProgressStore:
     def save(self, game: GameModel, profile: Profile) -> bool:
         if len(game.history) > MAX_HISTORY:
             raise InvalidProgress('History exceeds storage limit')
+        Profile.from_data(profile.stats, profile.best_scores, profile.fastest_seconds, profile.best_replays)
         raw = json.dumps({'schema': SCHEMA, 'active': snapshot(game), 'stats': profile.stats, 'best_scores': profile.best_scores,
-                          'fastest_seconds': profile.fastest_seconds},
+                          'fastest_seconds': profile.fastest_seconds, 'best_replays': profile.best_replays},
                          ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
         if len(raw) > MAX_BYTES:
             raise InvalidProgress('Progress file too large')

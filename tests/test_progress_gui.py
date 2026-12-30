@@ -438,7 +438,9 @@ class ProgressGuiTests(unittest.TestCase):
                     refresh.assert_called_once()
                 expected = {'first_win', 'no_assist', 'optimal'}
                 self.assertEqual(AchievementStore(root).load(), expected)
-                self.assertEqual(ProgressStore(path).load(GameModel()).stats['first_arrival']['wins'], 1)
+                saved = ProgressStore(path).load(GameModel())
+                self.assertEqual(saved.stats['first_arrival']['wins'], 1)
+                self.assertIn('first_arrival', saved.best_replays)
 
                 archive = root / 'winner.hrdsave'
                 export_profile(archive, root, window.game, window.profile)
@@ -453,6 +455,7 @@ class ProgressGuiTests(unittest.TestCase):
                 self.assertEqual(AchievementStore(store.path.parent).load(), expected)
                 self.assertTrue(game.finished)
                 self.assertEqual(profile.stats['first_arrival']['wins'], 1)
+                self.assertEqual(profile.best_replays, saved.best_replays)
             finally:
                 with patch.object(window, '_ask_save_failure', return_value='discard'):
                     window.close()
