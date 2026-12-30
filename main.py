@@ -139,16 +139,22 @@ def smoke_test() -> int:
             classic = window.game
             specs = [ChallengeSpec('first_arrival', mode, difficulty)
                      for mode, difficulty in (('steps', 'extreme'), ('dual', 'extreme'), ('no_regret', 'standard'))]
-            specs.append(DailyChallengeSpec(date(2024, 2, 29)))
+            # The official daily challenge can only open for the current date.
+            # Resolve it after the other smoke checks, not from a historical date.
+            specs.append(None)
             for spec in specs:
+                if spec is None:
+                    spec = DailyChallengeSpec(date.today())
                 if not window._start_challenge(spec):
                     raise RuntimeError('Challenge setup failed')
                 for move in shortest_path(window.game.positions):
                     index = index_for_solver_move(window.game.positions, move)
                     window._make_move(index, move.target % BOARD_W - move.source % BOARD_W,
                                       move.target // BOARD_W - move.source // BOARD_W, 1)
+                best = ChallengeRecords(Path(td), spec).load()
                 if (window.challenge.status != 'success' or not window._challenge_saved
-                        or ChallengeRecords(Path(td), spec).load().get('steps') != spec.layout.minimum_steps):
+                        or best.get('steps') != spec.layout.minimum_steps
+                        or getattr(best, 'replay_status', None) != 'verified'):
                     window._leave_challenge()
                     raise RuntimeError('Challenge settlement failed')
                 window._leave_challenge()
@@ -209,10 +215,25 @@ def smoke_test() -> int:
                     raise RuntimeError('Campaign advance failed')
             if campaign.poll() != CampaignStatus.SUCCESS:
                 raise RuntimeError('Campaign completion failed')
-            CampaignRecords(td, 'standard').save_success(campaign)
+            campaign_store = CampaignRecords(td, 'standard')
+            campaign_store.save_success(campaign)
+            if getattr(campaign_store.load(), 'replay_status', None) != 'verified':
+                raise RuntimeError('Campaign replay verification failed')
             window._refresh_achievements()
             if 'campaign' not in AchievementStore(td).load():
                 raise RuntimeError('Campaign achievement was not persisted')
+            # Complete a real classic board and confirm the evidence survives a reload.
+            from huarongdao.model import GameModel
+            from huarongdao.progress import ProgressStore
+            if not window.select_puzzle('first_arrival'):
+                raise RuntimeError('Classic replay setup failed')
+            for move in shortest_path(window.game.positions):
+                index = index_for_solver_move(window.game.positions, move)
+                window._make_move(index, move.target % BOARD_W - move.source % BOARD_W,
+                                  move.target // BOARD_W - move.source // BOARD_W, 1)
+            restored = ProgressStore(Path(td) / 'progress.json').load(GameModel())
+            if 'first_arrival' not in restored.best_replays:
+                raise RuntimeError('Classic replay evidence was not persisted')
             window.close()
         return 0
     finally:

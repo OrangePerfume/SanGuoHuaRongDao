@@ -89,6 +89,7 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
                         self.assertEqual(table.item(0, 0).text(), leap_day.isoformat())
                         self.assertEqual(table.item(0, 1).text(), str(spec.layout.minimum_steps))
                         self.assertIn('★★★', table.item(0, 3).text())
+                        self.assertEqual(table.item(0, 4).text(), tr(window.language, 'replay_verified'))
                         practice_button = next(button for button in dialog.findChildren(QPushButton)
                                                if button.text() == tr(window.language, 'daily_practice_open'))
                         self.assertFalse(practice_button.isEnabled())
@@ -140,6 +141,266 @@ class GeneratedPuzzleGuiTests(unittest.TestCase):
             finally:
                 if window.challenge is not None:
                     window._leave_challenge()
+                window.close()
+
+    def test_daily_history_filter_and_order_keep_original_date_and_readonly_scores(self):
+        import json
+        from PySide6.QtWidgets import QComboBox, QLabel, QPushButton, QTableWidget, QWidget
+        from huarongdao.challenge import DailyChallengeSpec
+        from huarongdao.challenge_ui import read_daily_overview
+        from huarongdao.gui import MainWindow
+
+        days = (date(2025, 12, 31), date(2026, 1, 1), date(2026, 1, 3))
+        today = date(2026, 2, 2)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for day in days[:2]:
+                spec = DailyChallengeSpec(day)
+                store = ChallengeRecords(root, spec)
+                store.path.write_text(json.dumps({
+                    **store._identity(), 'steps': spec.layout.minimum_steps, 'milliseconds': 1234,
+                }), encoding='utf-8')
+            ChallengeRecords(root, DailyChallengeSpec(days[2])).path.write_bytes(b'corrupt')
+            original = {path.name: path.read_bytes() for path in root.glob('challenge-*.json')}
+            window = MainWindow()
+            try:
+                window.enable_progress(root)
+                for language, _ in LANGUAGES:
+                    with self.subTest(language=language):
+                        window.set_language(language, persist=False)
+                        page = QWidget(window)
+                        try:
+                            with (patch('huarongdao.gui.date') as calendar,
+                                  patch('huarongdao.gui.read_daily_overview', wraps=read_daily_overview) as read,
+                                  patch.object(window, '_open_practice') as practice):
+                                calendar.today.return_value = today
+                                window._populate_daily_overview(page)
+                                month = page.findChild(QComboBox, 'dailyHistoryMonth')
+                                order = page.findChild(QComboBox, 'dailyHistoryOrder')
+                                summary = page.findChild(QLabel, 'dailyHistorySummary')
+                                table = page.findChild(QTableWidget)
+                                button = next(b for b in page.findChildren(QPushButton)
+                                              if b.text() == tr(language, 'daily_practice_open'))
+
+                                def visible_days():
+                                    return [table.item(row, 0).text() for row in range(table.rowCount())]
+
+                                def select_month(value):
+                                    index = month.findData(value)
+                                    self.assertGreaterEqual(index, 0)
+                                    month.setCurrentIndex(index)
+
+                                def check_summary(valid, unreadable):
+                                    self.assertEqual(summary.text(), tr(language, 'daily_history_count',
+                                                                        valid=valid, unreadable=unreadable))
+
+                                self.assertEqual([month.itemData(i) for i in range(month.count())],
+                                                 ['', '2026-02', '2026-01', '2025-12'])
+                                self.assertEqual(visible_days(), [d.isoformat() for d in reversed(days)])
+                                self.assertEqual(table.item(0, 4).text(), '—')
+                                self.assertEqual(table.item(1, 4).text(), tr(language, 'replay_legacy'))
+                                check_summary(2, 1)
+                                self.assertFalse(button.isEnabled())
+                                streaks = next(label for label in page.findChildren(QLabel)
+                                               if tr(language, 'daily_history_streak_partial') in label.text())
+                                original_streaks = streaks.text()
+                                self.assertIn(tr(language, 'daily_history_streaks', current=0, longest=2),
+                                              original_streaks)
+                                table.selectRow(0)  # corrupt record
+                                self.assertFalse(button.isEnabled())
+                                table.selectRow(1)  # 2026-01-01
+                                self.assertTrue(button.isEnabled())
+                                order.setCurrentIndex(order.findData('oldest'))
+                                self.assertEqual(visible_days(), [d.isoformat() for d in days])
+                                self.assertEqual(table.item(table.currentRow(), 0).text(), days[1].isoformat())
+                                self.assertTrue(button.isEnabled())
+                                button.click()
+                                self.assertEqual(practice.call_args.kwargs['daily'].day, days[1])
+                                select_month('2026-01')
+                                self.assertEqual(visible_days(), [d.isoformat() for d in days[1:]])
+                                self.assertEqual(table.item(table.currentRow(), 0).text(), days[1].isoformat())
+                                self.assertTrue(button.isEnabled())
+                                button.click()
+                                self.assertEqual(practice.call_args.kwargs['daily'].day, days[1])
+                                check_summary(1, 1)
+                                select_month('2025-12')
+                                self.assertEqual(visible_days(), [days[0].isoformat()])
+                                self.assertFalse(button.isEnabled())
+                                check_summary(1, 0)
+                                table.selectRow(0)
+                                button.click()
+                                self.assertEqual(practice.call_args.kwargs['daily'].day, days[0])
+                                select_month('2026-02')
+                                self.assertEqual(table.rowCount(), 0)
+                                self.assertFalse(button.isEnabled())
+                                check_summary(0, 0)
+                                select_month('')
+                                self.assertEqual(visible_days(), [d.isoformat() for d in days])
+                                self.assertFalse(button.isEnabled())
+                                check_summary(2, 1)
+                                self.assertEqual(streaks.text(), original_streaks)
+                                self.assertEqual(practice.call_count, 3)
+                                read.assert_called_once_with(root)
+                        finally:
+                            page.deleteLater()
+                            self.app.processEvents()
+                self.assertEqual({path.name: path.read_bytes() for path in root.glob('challenge-*.json')}, original)
+            finally:
+                window.close()
+
+    def test_daily_running_attempt_can_finish_after_midnight_but_not_restart(self):
+        from PySide6.QtWidgets import QMessageBox
+        from huarongdao.challenge import DailyChallengeSpec
+        from huarongdao.gui import MainWindow
+
+        before, after = date(2024, 2, 29), date(2024, 3, 1)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            window = MainWindow()
+            try:
+                window.enable_progress(root)
+                classic = window.game
+                with (patch('huarongdao.gui.date') as calendar,
+                      patch.object(window, '_confirm_discard', return_value=True),
+                      patch.object(QMessageBox, 'information') as warning):
+                    calendar.today.return_value = before
+                    window._choose_daily_challenge()
+                    original = window.challenge
+                    self.assertEqual(original.spec.day, before)
+                    calendar.today.return_value = after
+                    window._restart()
+                    self.assertIs(window.challenge, original)
+                    warning.assert_called_once()
+                    for move in shortest_path(window.game.positions):
+                        index = index_for_solver_move(window.game.positions, move)
+                        window._make_move(index, move.target % BOARD_W - move.source % BOARD_W,
+                                          move.target // BOARD_W - move.source // BOARD_W, 1)
+                    self.assertEqual(original.status, 'success')
+                    self.assertTrue(window._challenge_saved)
+                    store = ChallengeRecords(root, original.spec)
+                    saved = store.path.read_bytes()
+                    window._restart()
+                    self.assertEqual(warning.call_count, 2)
+                    self.assertIs(window.challenge, original)
+                    self.assertEqual(store.path.read_bytes(), saved)
+                    self.assertFalse(ChallengeRecords(root, DailyChallengeSpec(after)).path.exists())
+                    window._leave_challenge()
+                    self.assertIs(window.game, classic)
+                    window._choose_daily_challenge()
+                    self.assertEqual(window.challenge.spec.day, after)
+            finally:
+                if window.challenge is not None:
+                    window._leave_challenge()
+                window.close()
+
+    def test_daily_confirmation_that_crosses_midnight_does_not_start_old_attempt(self):
+        from PySide6.QtWidgets import QMessageBox
+        from huarongdao.gui import MainWindow
+
+        with TemporaryDirectory() as directory:
+            window = MainWindow()
+            try:
+                window.enable_progress(Path(directory))
+                window._make_move(8, 1, 0, 1)
+                classic = window.game
+                with (patch('huarongdao.gui.date') as calendar,
+                      patch.object(QMessageBox, 'information') as warning):
+                    calendar.today.return_value = date(2024, 12, 31)
+                    def cross_midnight(*args):
+                        calendar.today.return_value = date(2025, 1, 1)
+                        return True
+                    with patch.object(window, '_confirm_discard', side_effect=cross_midnight):
+                        window._choose_daily_challenge()
+                    self.assertIsNone(window.challenge)
+                    self.assertIs(window.game, classic)
+                    self.assertEqual(window.game.steps, 1)
+                    warning.assert_called_once()
+            finally:
+                window.close()
+
+    def test_future_daily_results_remain_on_disk_but_are_not_eligible(self):
+        import json
+        from PySide6.QtWidgets import QLabel, QPushButton, QTableWidget, QWidget
+        from huarongdao.challenge import DailyChallengeSpec
+        from huarongdao.gui import MainWindow
+
+        today, future = date(2024, 2, 29), date(2024, 3, 1)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for day in (today, future):
+                spec = DailyChallengeSpec(day)
+                store = ChallengeRecords(root, spec)
+                store.path.write_text(json.dumps({
+                    **store._identity(), 'steps': spec.layout.minimum_steps, 'milliseconds': 1234,
+                }), encoding='utf-8')
+            original = {p: p.read_bytes() for p in root.glob('challenge-*.json')}
+            window = MainWindow()
+            try:
+                window.enable_progress(root)
+                for language, _ in LANGUAGES:
+                    window.set_language(language, persist=False)
+                    page = QWidget(window)
+                    try:
+                        with (patch('huarongdao.gui.date') as calendar,
+                              patch.object(window, '_open_practice') as practice):
+                            calendar.today.return_value = today
+                            window._populate_daily_overview(page)
+                            summary = page.findChild(QLabel, 'dailyHistorySummary')
+                            self.assertEqual(summary.text(), tr(language, 'daily_history_count',
+                                valid=1, unreadable=0) + ' · ' +
+                                tr(language, 'daily_history_future_count', count=1))
+                            table = page.findChild(QTableWidget)
+                            self.assertEqual(table.item(0, 0).text(), future.isoformat())
+                            self.assertEqual(table.item(0, 1).text(), '—')
+                            self.assertEqual(table.item(0, 3).text(), tr(language, 'daily_history_future'))
+                            button = next(b for b in page.findChildren(QPushButton)
+                                          if b.text() == tr(language, 'daily_practice_open'))
+                            table.selectRow(0)
+                            self.assertFalse(button.isEnabled())
+                            button.click()
+                            practice.assert_not_called()
+                            table.selectRow(1)
+                            self.assertTrue(button.isEnabled())
+                            button.click()
+                            self.assertEqual(practice.call_args.kwargs['daily'].day, today)
+                    finally:
+                        page.deleteLater()
+                self.assertEqual({p: p.read_bytes() for p in root.glob('challenge-*.json')}, original)
+            finally:
+                window.close()
+
+    def test_achievement_dialog_excludes_unsupported_history_in_all_languages(self):
+        from PySide6.QtWidgets import QLabel, QProgressBar
+        from huarongdao.achievements import ACHIEVEMENTS, AchievementStore
+        from huarongdao.gui import MainWindow
+        from huarongdao.progress import Profile
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile = Profile()
+            profile.add('classic', 'wins')
+            profile.add('classic', 'moves', 116)
+            profile.add('classic', 'unassisted_wins')
+            store = AchievementStore(root)
+            store.update(profile)
+            saved = store.path.read_bytes()
+            window = MainWindow()
+            try:
+                window.enable_progress(root)
+                for language, _ in LANGUAGES:
+                    window.set_language(language, persist=False)
+                    def check(dialog):
+                        texts = [label.text() for label in dialog.findChildren(QLabel)]
+                        self.assertIn(tr(language, 'achievement_count', done=0, total=len(ACHIEVEMENTS)), texts)
+                        self.assertIn(tr(language, 'achievement_uncorroborated_notice', count=2), texts)
+                        self.assertEqual(dialog.findChild(QProgressBar).value(), 0)
+                        self.assertEqual(sum(t.startswith(tr(language, 'achievement_uncorroborated') + ' ·') for t in texts), 2)
+                        return dialog.result()
+                    with patch.object(window, '_exec_preferences_dialog', side_effect=check) as shown:
+                        window._open_achievements()
+                    shown.assert_called_once()
+                self.assertEqual(store.path.read_bytes(), saved)
+            finally:
                 window.close()
 
     def test_random_menu_reroll_hint_and_undo_leave_the_classic_game_intact(self):

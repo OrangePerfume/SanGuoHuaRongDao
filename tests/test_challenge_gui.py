@@ -82,6 +82,90 @@ class ChallengeGuiTests(unittest.TestCase):
                     win._leave_challenge()
                 win.close()
 
+    def test_history_evidence_column_distinguishes_new_and_legacy_scores(self):
+        import json
+        from PySide6.QtWidgets import QTabWidget, QTableWidget
+        from huarongdao.challenge import ChallengeSession
+        from huarongdao.gui import MainWindow
+        from test_challenge import solve
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            verified = ChallengeSpec('first_arrival', 'time', 'standard')
+            session = ChallengeSession(verified, Clock())
+            solve(session)
+            ChallengeRecords(root, verified).save_success(session)
+            legacy = ChallengeRecords(root, ChallengeSpec('first_arrival', 'steps', 'standard'))
+            legacy.path.write_text(json.dumps({**legacy._identity(), 'steps': 47, 'milliseconds': 500}))
+            window = MainWindow()
+            try:
+                window.enable_progress(root)
+                for language, _ in LANGUAGES:
+                    window.set_language(language, persist=False)
+                    def check(dialog):
+                        table = dialog.findChild(QTabWidget).currentWidget().findChild(QTableWidget)
+                        self.assertEqual(table.columnCount(), 5)
+                        self.assertEqual(table.horizontalHeaderItem(4).text(), tr(language, 'replay_heading'))
+                        statuses = [table.item(i, 4).text() for i in range(table.rowCount())]
+                        self.assertEqual(statuses.count(tr(language, 'replay_verified')), 1)
+                        self.assertEqual(statuses.count(tr(language, 'replay_legacy')), 1)
+                        self.assertEqual(statuses.count('—'), 76)
+                        return dialog.result()
+                    with patch.object(window, '_exec_preferences_dialog', side_effect=check):
+                        window._open_challenge_overview()
+            finally:
+                window.close()
+
+    def test_recovery_confirmation_does_not_archive_a_replaced_record(self):
+        from PySide6.QtWidgets import QMessageBox
+        from huarongdao.gui import MainWindow
+
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            win = MainWindow()
+            try:
+                win.enable_progress(root)
+                spec = ChallengeSpec('first_arrival', 'steps', 'extreme')
+                store = ChallengeRecords(root, spec)
+                store.path.write_bytes(b'first invalid')
+                def outside_change(*args, **kwargs):
+                    store.path.write_bytes(b'external replacement')
+                    return True
+
+                with (patch.object(win, '_confirm_discard', side_effect=outside_change),
+                      patch.object(QMessageBox, 'warning') as warning):
+                    self.assertTrue(win._start_challenge(spec, Clock()))
+                    warning.assert_called_once()
+                self.assertTrue(win._challenge_invalid_record)
+                self.assertEqual(store.path.read_bytes(), b'external replacement')
+                self.assertFalse(list(root.glob('challenge-backup-*')))
+                for move in shortest_path(win.game.positions):
+                    index = index_for_solver_move(win.game.positions, move)
+                    win._make_move(index, move.target % 4 - move.source % 4,
+                                   move.target // 4 - move.source // 4, 1)
+                self.assertEqual(win.challenge.status, 'success')
+                self.assertFalse(win._challenge_saved)
+                def replace_again(*args, **kwargs):
+                    store.path.write_bytes(b'changed again')
+                    return True
+                with (patch.object(win, '_confirm_discard', side_effect=replace_again),
+                      patch.object(QMessageBox, 'warning') as warning):
+                    win._retry_challenge_record()
+                    warning.assert_called_once()
+                self.assertFalse(win._challenge_saved)
+                self.assertEqual(store.path.read_bytes(), b'changed again')
+                self.assertFalse(list(root.glob('challenge-backup-*')))
+                with patch.object(win, '_confirm_discard', return_value=True):
+                    win._retry_challenge_record()
+                self.assertTrue(win._challenge_saved)
+                self.assertEqual(store.load().replay_status, 'verified')
+                backup, = root.glob('challenge-backup-*')
+                self.assertEqual((backup / store.path.name).read_bytes(), b'changed again')
+            finally:
+                if win.challenge is not None:
+                    win._leave_challenge()
+                win.close()
+
     def test_success_record_and_retry(self):
         from huarongdao.gui import MainWindow
         with TemporaryDirectory() as td:
@@ -102,6 +186,7 @@ class ChallengeGuiTests(unittest.TestCase):
                 win._retry_challenge_record()
                 self.assertTrue(win._challenge_saved)
                 self.assertEqual(ChallengeRecords(root, spec).load()['steps'], 47)
+                self.assertEqual(ChallengeRecords(root, spec).load().replay_status, 'verified')
                 self.assertEqual(win.profile.stats['first_arrival']['wins'], 0)
                 win._update_stats()
                 self.assertTrue(win._challenge_saved)

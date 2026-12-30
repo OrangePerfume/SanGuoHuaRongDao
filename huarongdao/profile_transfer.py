@@ -17,10 +17,10 @@ from uuid import uuid4
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 from zlib import error as DeflateError
 
-from .achievements import AchievementStore
+from .achievements import AchievementStore, achievement_progress, partition_unlocks
 from .campaign import CampaignRecords
 from .challenge import DailyChallengeSpec, DIFFICULTIES, challenge_specs
-from .challenge_records import ChallengeRecords
+from .challenge_records import ChallengeRecords, MAX_BYTES as CHALLENGE_BYTES
 from .model import GameModel
 from .practice_checkins import PracticeCheckins
 from .progress import MAX_BYTES as PROGRESS_BYTES, Profile, ProgressStore
@@ -42,6 +42,12 @@ _ARCHIVED_FILE = 'profile-archived'
 MAX_LABEL_LENGTH = 24
 
 
+def _record_limit(name: str) -> int:
+    if name == _PROGRESS:
+        return PROGRESS_BYTES
+    return CHALLENGE_BYTES if name.startswith('challenge-') else _MAX_RECORD_BYTES
+
+
 @dataclass(frozen=True)
 class ImportPreview:
     puzzle: str
@@ -52,6 +58,7 @@ class ImportPreview:
     campaigns: int
     achievements: int
     checkins: int
+    unverified_achievements: int = 0
 
 
 def _check_imported_directory(root: Path, directory: Path) -> None:
@@ -345,11 +352,11 @@ def _stage_snapshot(directory: Path, folder: Path, game: GameModel, profile: Pro
         if not path.is_file() or path.is_symlink():
             raise ValueError('Invalid local record path')
         with open_regular_file(path) as record:
-            data = record.read(_MAX_RECORD_BYTES + 1)
+            data = record.read(_record_limit(path.name) + 1)
         total_bytes += len(data)
         staged = folder / path.name
         records.append(staged)
-        if len(data) > _MAX_RECORD_BYTES or total_bytes > _MAX_ARCHIVE_BYTES or len(records) + 1 > _MAX_ENTRIES:
+        if len(data) > _record_limit(path.name) or total_bytes > _MAX_ARCHIVE_BYTES or len(records) + 1 > _MAX_ENTRIES:
             raise ValueError('Backup exceeds storage limits')
         _write_staged_record(staged, data, durable=durable)
         with open_regular_file(staged) as record:
@@ -368,7 +375,7 @@ def _checked_records(package: ZipFile) -> list[ZipInfo]:
             or not {_MANIFEST_NAME, _PROGRESS} <= names):
         raise ValueError('Invalid backup member list')
     for entry in entries:
-        limit = PROGRESS_BYTES if entry.filename == _PROGRESS else _MAX_RECORD_BYTES
+        limit = _record_limit(entry.filename)
         if (entry.file_size > limit or entry.compress_type not in (ZIP_STORED, ZIP_DEFLATED)
                 or entry.flag_bits & 1):
             raise ValueError('Unsupported backup member')
@@ -402,8 +409,8 @@ def _side_record_fingerprints(records: list[Path]) -> dict[str, bytes]:
         if path.name == _PROGRESS:
             continue
         with open_regular_file(path) as stream:
-            data = stream.read(_MAX_RECORD_BYTES + 1)
-        if len(data) > _MAX_RECORD_BYTES:
+            data = stream.read(_record_limit(path.name) + 1)
+        if len(data) > _record_limit(path.name):
             raise ValueError('Staged record exceeds storage limits')
         fingerprints[path.name] = sha256(data).digest()
     return fingerprints
@@ -420,7 +427,7 @@ def _verify_local_side_records(directory: Path, fingerprints: dict[str, bytes]) 
         if expected is None or path.is_symlink() or not path.is_file():
             raise ValueError('Local record list changed during export')
         with open_regular_file(path) as source:
-            if sha256(source.read(_MAX_RECORD_BYTES + 1)).digest() != expected:
+            if sha256(source.read(_record_limit(path.name) + 1)).digest() != expected:
                 raise ValueError('Local record content changed during export')
     if remaining:
         raise ValueError('Local records disappeared during export')
@@ -564,7 +571,7 @@ def _staged_fingerprints(folder: Path) -> dict[str, bytes]:
             raise ValueError('Unexpected staged file')
         if not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError('Invalid staged file')
-        limit = PROGRESS_BYTES if name == _PROGRESS else _MAX_RECORD_BYTES
+        limit = _record_limit(name)
         if name == _LABEL_FILE:
             limit = MAX_LABEL_LENGTH * 4
         with open_regular_file(path) as stream:
@@ -610,12 +617,19 @@ def _create_profile(root: Path, prepare: Callable[[Path], dict[str, int]], *,
         profile = store.load(game, require_file=True)
         profile.import_legacy_scores(folder)
         if confirm is not None:
+            achievement_store = AchievementStore(folder)
+            if achievement_store.path.name in record_counts:
+                verified, historical = partition_unlocks(
+                    achievement_store.load(), achievement_progress(profile, folder))
+            else:
+                verified = historical = frozenset()
             preview = ImportPreview(
                 puzzle=game.puzzle_id, steps=game.steps, seconds=int(game.elapsed),
                 best_scores=len(profile.best_scores),
                 challenges=sum(name.startswith('challenge-') for name in record_counts),
                 campaigns=sum(name.startswith('campaign-') for name in record_counts),
-                achievements=record_counts.get(AchievementStore(folder).path.name, 0),
+                achievements=len(verified),
+                unverified_achievements=len(historical),
                 checkins=sum(size for name, size in record_counts.items() if name.startswith('practice-checkins-')),
             )
             if not confirm(preview):

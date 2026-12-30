@@ -9,8 +9,10 @@ import tempfile
 
 from .storage_io import open_regular_file, regular_or_missing
 from .challenge import ChallengeSession, ChallengeSpec, ChallengeResult, DIFFICULTIES, stars_for
+from .replay import ScoreSummary, verify_replay
 
-CAMPAIGN_VERSION = 1
+CAMPAIGN_VERSION = 1  # Rule version / filename, unchanged.
+REPLAY_SCHEMA = 2
 CAMPAIGN_PUZZLES = ('first_arrival', 'side_by_side', 'classic')
 
 
@@ -103,17 +105,22 @@ class CampaignRecords:
 
     def _validate(self, data):
         if (not isinstance(data, dict) or set(data) != {'schema', 'difficulty', 'stages'}
-                or type(data['schema']) is not int or data['schema'] != CAMPAIGN_VERSION
+                or type(data['schema']) is not int or data['schema'] not in (CAMPAIGN_VERSION, REPLAY_SCHEMA)
                 or data['difficulty'] != self.difficulty or not isinstance(data['stages'], list)
                 or len(data['stages']) != len(CAMPAIGN_PUZZLES)):
             raise ValueError('Invalid campaign record')
+        current = data['schema'] == REPLAY_SCHEMA
+        fields = {'puzzle', 'steps', 'milliseconds', 'replay'} if current else {'puzzle', 'steps', 'milliseconds'}
         for puzzle, stage in zip(CAMPAIGN_PUZZLES, data['stages']):
-            if (not isinstance(stage, dict) or set(stage) != {'puzzle', 'steps', 'milliseconds'}
-                    or stage['puzzle'] != puzzle or not stars_for(
-                        ChallengeSpec(puzzle, 'dual', self.difficulty), stage['steps'], stage['milliseconds'])):
+            spec = ChallengeSpec(puzzle, 'dual', self.difficulty)
+            if (not isinstance(stage, dict) or set(stage) != fields
+                    or stage['puzzle'] != puzzle or not stars_for(spec, stage['steps'], stage['milliseconds'])):
                 raise ValueError('Invalid campaign stage')
-        return {'steps': sum(s['steps'] for s in data['stages']),
-                'milliseconds': sum(s['milliseconds'] for s in data['stages'])}
+            if current:
+                verify_replay(spec.layout, stage['replay'], stage['steps'], single_cell=True)
+        return ScoreSummary({'steps': sum(s['steps'] for s in data['stages']),
+                             'milliseconds': sum(s['milliseconds'] for s in data['stages'])},
+                            'verified' if current else 'legacy')
 
     @staticmethod
     def _unique(pairs):
@@ -124,11 +131,18 @@ class CampaignRecords:
             result[key] = value
         return result
 
-    def load(self):
+    def _read_raw(self):
         try:
             with open_regular_file(self.path) as src:
-                raw = src.read(4097)
+                return src.read(4097)
         except FileNotFoundError:
+            return None
+
+    def load(self):
+        return self._parse(self._read_raw())
+
+    def _parse(self, raw):
+        if raw is None:
             return {}
         if len(raw) > 4096:
             raise ValueError('Campaign file too large')
@@ -140,23 +154,27 @@ class CampaignRecords:
     def save_success(self, run):
         if not isinstance(run, CampaignSession) or run.poll() != CampaignStatus.SUCCESS or run.result.difficulty != self.difficulty:
             raise ValueError('Only completed matching campaigns can be recorded')
-        data = {'schema': CAMPAIGN_VERSION, 'difficulty': self.difficulty, 'stages': [
-            {'puzzle': s.spec.puzzle, 'steps': s.steps, 'milliseconds': s.milliseconds}
+        data = {'schema': REPLAY_SCHEMA, 'difficulty': self.difficulty, 'stages': [
+            {'puzzle': s.spec.puzzle, 'steps': s.steps, 'milliseconds': s.milliseconds, 'replay': s.replay}
             for s in run.result.stages]}
         score = self._validate(data)
-        old = self.load()
+        original = self._read_raw()
+        old = self._parse(original)
         if old and (old['steps'], old['milliseconds']) <= (score['steps'], score['milliseconds']):
-            return False
+            if score != old or old.replay_status == 'verified':
+                return False
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.path.parent,
                                              prefix='.campaign-', suffix='.tmp', delete=False) as dst:
                 tmp = Path(dst.name)
-                json.dump(data, dst)
+                json.dump(data, dst, separators=(',', ':'))
                 dst.flush()
                 os.fsync(dst.fileno())
             regular_or_missing(self.path)
+            if self._read_raw() != original:
+                raise OSError('Campaign record changed during write')
             os.replace(tmp, self.path)
         finally:
             if tmp is not None:

@@ -80,7 +80,7 @@ class ExtendedChallengeTests(unittest.TestCase):
                 self.assertTrue(store.save_success(session))
                 self.assertFalse(store.save_success(session))
                 self.assertEqual(store.load(), {'steps':47, 'milliseconds':0})
-                self.assertEqual(json.loads(store.path.read_text())['schema'], 2)
+                self.assertEqual(json.loads(store.path.read_text())['schema'], 3)
             self.assertEqual(len(list(root.glob('*.json'))), 4)
             spec = ChallengeSpec('first_arrival', 'dual', 'standard')
             store = ChallengeRecords(root, spec)

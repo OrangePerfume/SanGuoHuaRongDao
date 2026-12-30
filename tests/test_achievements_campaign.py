@@ -48,6 +48,7 @@ class AchievementCampaignTests(unittest.TestCase):
         with TemporaryDirectory() as td:
             profile = Profile()
             profile.add('classic', 'wins')
+            profile.add('classic', 'moves', 116)
             profile.add('classic', 'unassisted_wins')
             store = AchievementStore(td)
             unlocked, new = store.update(profile)
@@ -77,6 +78,7 @@ class AchievementCampaignTests(unittest.TestCase):
             store.path.unlink()
             profile = Profile()
             profile.add('classic', 'wins')
+            profile.add('classic', 'moves', 116)
             with patch('huarongdao.achievements.os.replace', side_effect=OSError):
                 with self.assertRaises(OSError):
                     store.update(profile)
@@ -104,3 +106,20 @@ class AchievementCampaignTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.save_success(run)
             self.assertEqual(store.path.read_text(), '{broken')
+
+
+    def test_external_achievement_change_is_not_overwritten(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            profile = Profile()
+            profile.add('classic', 'wins')
+            profile.add('classic', 'moves', 116)
+            store = AchievementStore(root)
+            changed = b'{"schema":1,"unlocked":["campaign"]}'
+            with patch('huarongdao.achievements.regular_or_missing',
+                       side_effect=lambda path: path.write_bytes(changed)):
+                with self.assertRaises(OSError):
+                    store.update(profile)
+            self.assertEqual(store.path.read_bytes(), changed)
+            self.assertEqual(list(root.iterdir()), [store.path])
+            self.assertEqual(store.update(profile), ({'campaign', 'first_win'}, {'first_win'}))

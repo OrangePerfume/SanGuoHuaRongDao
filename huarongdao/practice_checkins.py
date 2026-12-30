@@ -8,6 +8,7 @@ import re
 import tempfile
 
 from .storage_io import open_regular_file, regular_or_missing
+from .records import _unique_fields
 
 
 class PracticeCheckins:
@@ -19,16 +20,25 @@ class PracticeCheckins:
     def _path(self, year: int, month: int) -> Path:
         return self.directory / f'practice-checkins-v1-{year:04d}-{month:02d}.json'
 
-    def load_month(self, year: int, month: int) -> frozenset[int]:
+    @staticmethod
+    def _read_raw(path: Path) -> bytes | None:
         try:
-            with open_regular_file(self._path(year, month)) as source:
-                raw = source.read(1025)
+            with open_regular_file(path) as source:
+                return source.read(1025)
         except FileNotFoundError:
+            return None
+
+    def load_month(self, year: int, month: int) -> frozenset[int]:
+        return self._parse(self._read_raw(self._path(year, month)), year, month)
+
+    @staticmethod
+    def _parse(raw: bytes | None, year: int, month: int) -> frozenset[int]:
+        if raw is None:
             return frozenset()
         if len(raw) > 1024:
             raise ValueError('Practice check-in file too large')
         try:
-            data = json.loads(raw)
+            data = json.loads(raw, object_pairs_hook=_unique_fields)
         except (ValueError, RecursionError) as exc:
             raise ValueError('Invalid practice check-in file') from exc
         if (not isinstance(data, dict) or set(data) != {'schema', 'month', 'days'}
@@ -66,10 +76,11 @@ class PracticeCheckins:
         return days
 
     def mark(self, day: date) -> bool:
-        days = self.load_month(day.year, day.month)
+        target = self._path(day.year, day.month)
+        original = self._read_raw(target)
+        days = self._parse(original, day.year, day.month)
         if day.day in days:
             return False
-        target = self._path(day.year, day.month)
         self.directory.mkdir(parents=True, exist_ok=True)
         temporary = None
         try:
@@ -80,6 +91,8 @@ class PracticeCheckins:
                 stream.flush()
                 os.fsync(stream.fileno())
             regular_or_missing(target)
+            if self._read_raw(target) != original:
+                raise OSError('Practice check-in file changed during write')
             os.replace(temporary, target)
         finally:
             if temporary is not None:

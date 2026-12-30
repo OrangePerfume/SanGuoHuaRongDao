@@ -624,7 +624,7 @@ class ProfileTransferTests(unittest.TestCase):
             game = GameModel()
             game.select_puzzle('first_arrival')
             profile = Profile()
-            profile.remember_best('classic', 90, 120)
+            profile.remember_best('classic', 116, 120)
             PracticeCheckins(source).mark(date(2026, 12, 25))
             archive = root / 'backup.hrdsave'
             export_profile(archive, source, game, profile)

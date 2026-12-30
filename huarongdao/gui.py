@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__
 from .dialog_theme import DIALOG_STYLE
-from .achievements import ACHIEVEMENTS, AchievementStore, achievement_progress
+from .achievements import ACHIEVEMENTS, AchievementStore, achievement_progress, partition_unlocks
 from .campaign import CAMPAIGN_PUZZLES, CampaignSession, CampaignRecords, CampaignStatus
 from .core import (BOARD_W, BOARD_H, PIECES, display_hint_rectangles,
                    occupied_by, shifted_group, target_for_click, destination_footprints)
@@ -38,12 +38,13 @@ from .challenge import (
 )
 from .challenge_records import ChallengeRecords, InvalidChallengeRecord
 from .challenge_ui import (
-    PreparationClock, archive_invalid_record, daily_streaks, read_challenge_overview, read_daily_overview,
+    PreparationClock, archive_invalid_record, daily_streaks, invalid_record_version, read_challenge_overview, read_daily_overview,
 )
 from .generated_puzzles import difficulty_for_steps, practice_code, puzzle_from_practice_code, random_puzzle
 from .hint import NextMove, next_move, format_hint
 from .motion import ANIMATION_DURATIONS_MS, MotionTrack
 from .records import RecordStore
+from .replay import InvalidReplay, classic_replay
 from .progress import InvalidProgress, Profile, ProgressConflict, ProgressStore
 from .profile_transfer import (
     ARCHIVE_SUFFIX, MAX_LABEL_LENGTH, ImportPreview, LocalProfilePreview, active_record_directory,
@@ -1747,16 +1748,33 @@ class MainWindow(QMainWindow):
             self._challenge_transition = False
             self._queue_win_dialog()
 
+    def _check_daily_attempt_date(self, spec: ChallengeSpec | DailyChallengeSpec) -> bool:
+        # A running attempt keeps its opening date. Only a NEW attempt must
+        # match the current local calendar date, including after modal dialogs.
+        if not isinstance(spec, DailyChallengeSpec) or spec.day == date.today():
+            return True
+        QMessageBox.information(self, tr(self.language, 'challenge_daily'),
+                                tr(self.language, 'daily_attempt_date_changed'))
+        return False
+
     def _prepare_challenge(self, spec: ChallengeSpec | DailyChallengeSpec, clock=None) -> bool:
         t = lambda key: tr(self.language, key)
+        if not self._check_daily_attempt_date(spec):
+            return False
         writable = self._records_writable and self._progress_lock is not None
         if not writable and not self._confirm_discard(t('challenge_title'), t('challenge_readonly_confirm')):
             return False
+        if not self._check_daily_attempt_date(spec):
+            return False
         store = ChallengeRecords(self.record_directory, spec)
         best, read_error, invalid = self._read_challenge_best(store)
-        if invalid and writable and self._confirm_discard(t('challenge_recover'), t('challenge_recover_confirm')):
+        if invalid and writable:
             try:
-                archive_invalid_record(store)
+                version = invalid_record_version(store)
+                if version is not None and self._confirm_discard(t('challenge_recover'), t('challenge_recover_confirm')):
+                    if not self._check_daily_attempt_date(spec):
+                        return False
+                    archive_invalid_record(store, expected=version)
             except OSError:
                 QMessageBox.warning(self, t('challenge_recover'), t('challenge_recover_error'))
             best, read_error, invalid = self._read_challenge_best(store)
@@ -1766,7 +1784,8 @@ class MainWindow(QMainWindow):
                 self.game.toggle_pause()
             # Never leave a writable classic game without a successful save
             # unless the player explicitly chooses to proceed without saving.
-            if not self._save_before_leaving(for_challenge=True):
+            if (not self._save_before_leaving(for_challenge=True)
+                    or not self._check_daily_attempt_date(spec)):
                 if was_running:
                     self.game.toggle_pause()
                 self._update_stats()
@@ -1774,6 +1793,8 @@ class MainWindow(QMainWindow):
             self._classic_game = self.game
             self._classic_new_best = self._new_best
         else:
+            if not self._check_daily_attempt_date(spec):
+                return False
             self.challenge.abandon()
         self._cancel_pending_win()
         self._close_challenge_dialog()
@@ -1873,17 +1894,20 @@ class MainWindow(QMainWindow):
             bar.setValue(remaining)
 
     def _retry_challenge_record(self) -> None:
-        if self.challenge is None or self.challenge.status != 'success' or self._challenge_readonly:
+        if (self.challenge is None or self.challenge.status != 'success' or self._challenge_readonly
+                or not self._records_writable or self._progress_lock is None):
             return
         store = ChallengeRecords(self.record_directory, self.challenge.spec)
         _, read_error, invalid = self._read_challenge_best(store)
         self._challenge_read_error, self._challenge_invalid_record = read_error, invalid
         if invalid:
             t = lambda key: tr(self.language, key)
-            if not self._confirm_discard(t('challenge_recover'), t('challenge_recover_confirm')):
-                return
             try:
-                archive_invalid_record(store)
+                version = invalid_record_version(store)
+                if version is not None:
+                    if not self._confirm_discard(t('challenge_recover'), t('challenge_recover_confirm')):
+                        return
+                    archive_invalid_record(store, expected=version)
             except OSError:
                 QMessageBox.warning(self, t('challenge_recover'), t('challenge_recover_error'))
                 return
@@ -1900,16 +1924,16 @@ class MainWindow(QMainWindow):
         self._challenge_write_error = False
         if not self._challenge_read_error:
             try:
-                improved = store.save_success(self.challenge)
+                written = store.save_success(self.challenge)
+                latest = store.load() if written else self._challenge_best
             except (OSError, ValueError):
                 self._challenge_write_error = True
             else:
                 self._challenge_saved = True
                 self._challenge_previous_best = self._challenge_best.copy()
-                self._challenge_new_best = self._challenge_new_best or improved
+                self._challenge_new_best = self._challenge_new_best or (written and latest != self._challenge_best)
                 snapshot = self.challenge.result
-                if improved:
-                    self._challenge_best = {'steps': snapshot.steps, 'milliseconds': snapshot.milliseconds}
+                self._challenge_best = latest
                 if isinstance(snapshot.spec, ChallengeSpec):
                     self._refresh_achievements()
         self._challenge_error = self._challenge_read_error or self._challenge_write_error
@@ -2083,7 +2107,7 @@ class MainWindow(QMainWindow):
         records = read_challenge_overview(self.record_directory)
         dialog = QDialog(self)
         dialog.setWindowTitle(t('challenge_overview'))
-        dialog.resize(720, 520)
+        dialog.resize(800, 540)
         dialog.setFont(font(10))
         dialog.setStyleSheet(DIALOG_STYLE)
         layout = QVBoxLayout(dialog)
@@ -2102,14 +2126,25 @@ class MainWindow(QMainWindow):
         bar.setRange(0, len(records))
         bar.setValue(completed)
         standard_layout.addWidget(bar)
-        headers = [t('puzzle_button'), t('challenge_mode'), t('challenge_difficulty'), t('challenge_overview')]
+        evidence_note = QLabel(t('replay_explanation'), standard_page)
+        wrap_to_available_width(evidence_note)
+        standard_layout.addWidget(evidence_note)
+        headers = [t('puzzle_button'), t('challenge_mode'), t('challenge_difficulty'),
+                   t('challenge_overview'), t('replay_heading')]
         rows = [
             [t('puzzle_' + spec.puzzle), t('challenge_' + spec.mode),
              t('challenge_unrestricted' if spec.mode == 'no_regret' else 'challenge_' + spec.difficulty),
-             self._challenge_best_text(best, spec) if best else t('challenge_read_error' if best is None else 'challenge_no_best')]
+             self._challenge_best_text(best, spec) if best else t('challenge_read_error' if best is None else 'challenge_no_best'),
+             self._score_evidence(best)]
             for spec, best in records
         ]
-        standard_layout.addWidget(self._challenge_records_table(standard_page, headers, rows))
+        standard_table = self._challenge_records_table(standard_page, headers, rows)
+        # Fit the two-line score, but distribute the remaining width across
+        # the other four columns rather than compressing short Chinese labels.
+        header = standard_table.horizontalHeader()
+        header.setMaximumSectionSize(300)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        standard_layout.addWidget(standard_table)
 
         def open_daily(index):
             if tabs.widget(index) is daily_page and daily_page.layout() is None:
@@ -2123,6 +2158,11 @@ class MainWindow(QMainWindow):
             self._exec_preferences_dialog(dialog)
         finally:
             dialog.deleteLater()
+
+    def _score_evidence(self, best: dict | None) -> str:
+        if not best:
+            return '—'
+        return tr(self.language, 'replay_' + getattr(best, 'replay_status', 'legacy'))
 
     @staticmethod
     def _challenge_records_table(parent, headers, rows):
@@ -2152,40 +2192,119 @@ class MainWindow(QMainWindow):
             message = QLabel(t('challenge_read_error'), page)
         else:
             if records:
-                current, longest = daily_streaks((spec.day for spec, best in records if best), date.today())
+                today = date.today()
+                current, longest = daily_streaks((spec.day for spec, best in records if best), today)
                 streaks = QLabel(t('daily_history_streaks', current=current, longest=longest), page)
                 wrap_to_available_width(streaks)
                 streaks.setToolTip(t('daily_history_streak_rule'))
+                if any(best is None for _, best in records):
+                    streaks.setText(streaks.text() + '\n' + t('daily_history_streak_partial'))
                 layout.addWidget(streaks)
-                rows = []
+                evidence_note = QLabel(t('replay_explanation'), page)
+                wrap_to_available_width(evidence_note)
+                layout.addWidget(evidence_note)
+
+                filters = QHBoxLayout()
+                month = QComboBox(page)
+                month.setObjectName('dailyHistoryMonth')
+                month.addItem(t('daily_history_all_months'), '')
+                months = {today.isoformat()[:7], *(spec.day.isoformat()[:7] for spec, _ in records)}
+                for value in sorted(months, reverse=True):
+                    month.addItem(value, value)
+                month_label = QLabel(t('daily_history_month'), page)
+                month_label.setBuddy(month)
+                filters.addWidget(month_label)
+                filters.addWidget(month, 1)
+                order = QComboBox(page)
+                order.setObjectName('dailyHistoryOrder')
+                order.addItem(t('daily_history_newest'), 'newest')
+                order.addItem(t('daily_history_oldest'), 'oldest')
+                order_label = QLabel(t('daily_history_order'), page)
+                order_label.setBuddy(order)
+                filters.addWidget(order_label)
+                filters.addWidget(order, 1)
+                layout.addLayout(filters)
+
+                summary = QLabel(page)
+                summary.setObjectName('dailyHistorySummary')
+                wrap_to_available_width(summary)
+                layout.addWidget(summary)
+                empty = QLabel(t('daily_history_no_matches'), page)
+                wrap_to_available_width(empty)
+                layout.addWidget(empty)
+
+                # Cache the formatted score and its original date together. Filtering and
+                # sorting should not reread files, regenerate ratings, or confuse row indices.
+                rows = {}
                 for spec, best in records:
-                    if best is None:
-                        rows.append([spec.day.isoformat(), '—', '—', t('daily_history_unreadable')])
-                        continue
-                    seconds, fraction = divmod(best['milliseconds'], 1000)
-                    rows.append([spec.day.isoformat(), str(best['steps']),
-                                 f'{self._challenge_time(seconds)}.{fraction:03}',
-                                 self._challenge_rating(spec, best['steps'], best['milliseconds'])])
-                headers = [t('daily_history_date'), t('moves'), t('time'), t('daily_history_rating')]
-                table = self._challenge_records_table(page, headers, rows)
+                    day = spec.day.isoformat()
+                    if spec.day > today:
+                        values = [day, '—', '—', t('daily_history_future'), '—']
+                    elif best is None:
+                        values = [day, '—', '—', t('daily_history_unreadable'), '—']
+                    else:
+                        seconds, fraction = divmod(best['milliseconds'], 1000)
+                        values = [day, str(best['steps']),
+                                  f'{self._challenge_time(seconds)}.{fraction:03}',
+                                  self._challenge_rating(spec, best['steps'], best['milliseconds']),
+                                  self._score_evidence(best)]
+                    rows[day] = (spec, best, values)
+                headers = [t('daily_history_date'), t('moves'), t('time'), t('daily_history_rating'), t('replay_heading')]
+                table = self._challenge_records_table(page, headers, [])
                 table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-                layout.addWidget(table)
+                layout.addWidget(table, 1)
                 practice = QPushButton(t('daily_practice_open'), page)
                 practice.setEnabled(False)
                 practice.setToolTip(t('daily_practice_tooltip'))
 
+                def selected_day() -> str | None:
+                    item = table.item(table.currentRow(), 0)
+                    if item is None or not item.isSelected():
+                        return None
+                    return item.text()
+
                 def update_practice() -> None:
-                    row = table.currentRow()
-                    practice.setEnabled(row >= 0 and bool(table.selectedItems()) and records[row][1] is not None)
+                    day = selected_day()
+                    practice.setEnabled(day in rows and rows[day][1] is not None
+                                        and rows[day][0].day <= min(today, date.today()))
 
                 def open_practice() -> None:
-                    row = table.currentRow()
-                    if row >= 0 and practice.isEnabled():
-                        self._open_practice(daily=records[row][0], dialog_parent=page.window())
+                    day = selected_day()
+                    if (day in rows and rows[day][1] is not None
+                            and rows[day][0].day <= min(today, date.today())):
+                        self._open_practice(daily=rows[day][0], dialog_parent=page.window())
+
+                def refresh_rows() -> None:
+                    selected = selected_day()
+                    chosen_month = month.currentData()
+                    days = sorted((day for day in rows if not chosen_month or day[:7] == chosen_month),
+                                  reverse=order.currentData() == 'newest')
+                    future = sum(rows[day][0].day > today for day in days)
+                    unreadable = sum(rows[day][0].day <= today and rows[day][1] is None for day in days)
+                    valid = len(days) - future - unreadable
+                    with QSignalBlocker(table):
+                        table.clearSelection()
+                        table.setCurrentCell(-1, -1)
+                        table.clearContents()
+                        table.setRowCount(len(days))
+                        for row, day in enumerate(days):
+                            for col, value in enumerate(rows[day][2]):
+                                item = QTableWidgetItem(value)
+                                item.setToolTip(value)
+                                table.setItem(row, col, item)
+                        if selected in days:
+                            table.selectRow(days.index(selected))
+                    summary.setText(t('daily_history_count', valid=valid, unreadable=unreadable)
+                                    + (' · ' + t('daily_history_future_count', count=future) if future else ''))
+                    empty.setVisible(not days)
+                    update_practice()
 
                 table.itemSelectionChanged.connect(update_practice)
                 practice.clicked.connect(open_practice)
+                month.currentIndexChanged.connect(refresh_rows)
+                order.currentIndexChanged.connect(refresh_rows)
                 layout.addWidget(practice)
+                refresh_rows()
                 return
             message = QLabel(t('daily_history_empty'), page)
         wrap_to_available_width(message)
@@ -2374,12 +2493,17 @@ class MainWindow(QMainWindow):
     def _record_move(self, cost: int) -> None:
         if self._records_writable:
             self.profile.add(self.game.puzzle_id, 'moves', cost)
-            if self.game.finished:
-                self.profile.record_completion(self.game)
-                self._pending_classic_achievements = True
-                self._new_best = self.profile.remember_best(self.game.puzzle_id, self.game.steps,
-                                                            int(self.game.elapsed))
-                self._load_best()
+            if self.game.finished and self.game.steps >= PUZZLES[self.game.puzzle_id].minimum_steps:
+                try:
+                    replay = classic_replay(self.game)
+                except InvalidReplay:
+                    replay = None
+                if replay is not None:
+                    self.profile.record_completion(self.game)
+                    self._pending_classic_achievements = True
+                    self._new_best = self.profile.remember_best(self.game.puzzle_id, self.game.steps,
+                                                                int(self.game.elapsed), replay=replay)
+                    self._load_best()
         self._save_progress()
         if self.game.finished:
             self._refresh_puzzle_labels()
@@ -2504,6 +2628,8 @@ class MainWindow(QMainWindow):
                   challenges=preview.challenges, campaigns=preview.campaigns),
                 t('profile_import_preview_activity', achievements=preview.achievements, checkins=preview.checkins),
             ))
+            if preview.unverified_achievements:
+                details += '\n' + t('profile_import_unverified_achievements', count=preview.unverified_achievements)
             message = details + '\n\n' + t('profile_import_confirm' if activate else 'profile_import_local_confirm')
             if not self._confirm_discard(title, message, parent=parent):
                 return False
@@ -2804,6 +2930,9 @@ class MainWindow(QMainWindow):
         summary = QLabel(t('stats_summary', wins=totals['wins']), content)
         wrap_to_available_width(summary)
         rows.addWidget(summary)
+        evidence_note = QLabel(t('replay_explanation'), content)
+        wrap_to_available_width(evidence_note)
+        rows.addWidget(evidence_note)
         for puzzle_id, puzzle in PUZZLES.items():
             card = QFrame(content)
             card.setStyleSheet('QFrame{background:#FAEED8;border:1px solid #CFAF80;border-radius:8px;} QLabel{border:0;background:transparent;}')
@@ -2818,6 +2947,7 @@ class MainWindow(QMainWindow):
                          if best else t('best_none'))
             if best:
                 best_text += '\n' + t('stats_gap', steps=max(0, best['steps'] - puzzle.minimum_steps))
+                best_text += ' · ' + t('replay_verified' if puzzle.id in self.profile.best_replays else 'replay_legacy')
             if puzzle.id in self.profile.fastest_seconds:
                 best_text += '\n' + t('stats_fastest', time=duration(self.profile.fastest_seconds[puzzle.id]))
             body = QLabel(best_text + '\n' + t('stats_counts', **row), card)
@@ -2946,6 +3076,8 @@ class MainWindow(QMainWindow):
                 best = CampaignRecords(self.record_directory, difficulty.currentData()).load()
                 ms = best.get('milliseconds', 0)
                 text = t('challenge_best', steps=best['steps'], time=f'{self._challenge_time(ms//1000)}.{ms%1000:03}') if best else t('challenge_no_best')
+                if best:
+                    text += '\n' + self._score_evidence(best)
             except (OSError, ValueError):
                 text = t('challenge_read_error')
             best_label.setText(text)
@@ -2979,6 +3111,8 @@ class MainWindow(QMainWindow):
                        dialog_parent: QWidget | None = None,
                        choose: Callable[[], Puzzle | None] | None = None) -> None:
         if self.challenge is not None or self._challenge_transition:
+            return
+        if daily is not None and daily.day > date.today():
             return
         with self._pause_for_practice():
             puzzle = choose() if choose is not None else None
@@ -3041,19 +3175,28 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError, RecursionError):
             unlocked = frozenset()
             error = True
-        progress = achievement_progress(self.profile, self.record_directory)
+        try:
+            progress = achievement_progress(self.profile, self.record_directory)
+        except (OSError, ValueError, RecursionError):
+            progress = dict.fromkeys((a.id for a in ACHIEVEMENTS), 0)
+            error = True
+        verified, historical = partition_unlocks(unlocked, progress)
         dialog = QDialog(self)
         dialog.setWindowTitle(t('achievement_title'))
         dialog.setStyleSheet(DIALOG_STYLE)
         dialog.resize(650, 540)
         layout = QVBoxLayout(dialog)
-        heading = QLabel(t('achievement_count', done=len(unlocked), total=len(ACHIEVEMENTS)))
+        heading = QLabel(t('achievement_count', done=len(verified), total=len(ACHIEVEMENTS)))
         heading.setFont(font(15, True))
         layout.addWidget(heading)
         meter = QProgressBar(dialog)
         meter.setRange(0, len(ACHIEVEMENTS))
-        meter.setValue(len(unlocked))
+        meter.setValue(len(verified))
         layout.addWidget(meter)
+        if historical:
+            notice = QLabel(t('achievement_uncorroborated_notice', count=len(historical)))
+            wrap_to_available_width(notice)
+            layout.addWidget(notice)
         if error:
             layout.addWidget(QLabel(t('achievement_error')))
         scroll = QScrollArea(dialog)
@@ -3062,7 +3205,7 @@ class MainWindow(QMainWindow):
         cards = QGridLayout(content)
         for i, item in enumerate(ACHIEVEMENTS):
             card, box = self._section_card(content)
-            earned = item.id in unlocked
+            earned = item.id in verified
             badge = QLabel()
             badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
             badge.setPixmap(achievement_medal(i, item.tier, earned))
@@ -3074,8 +3217,10 @@ class MainWindow(QMainWindow):
             detail = QLabel(t('ach_desc_' + item.id))
             wrap_to_available_width(detail)
             box.addWidget(detail)
-            state = QLabel(t('achievement_unlocked') if earned else t('achievement_locked') +
-                           f" · {min(progress[item.id], item.target)}/{item.target}")
+            state_key = ('achievement_unlocked' if earned else
+                         'achievement_uncorroborated' if item.id in historical else 'achievement_locked')
+            state = QLabel(t(state_key) + ('' if earned else
+                           f" · {min(progress[item.id], item.target)}/{item.target}"))
             wrap_to_available_width(state)
             box.addWidget(state)
             cards.addWidget(card, i // 2, i % 2)

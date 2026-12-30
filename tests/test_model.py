@@ -96,8 +96,9 @@ class RecordTests(unittest.TestCase):
             self.assertFalse(store.update_best(116, 500))
             self.assertTrue(store.update_best(116, 400))
             self.assertEqual(store.load(),{'steps':116,'seconds':400})
-            self.assertTrue(store.update_best(115, 900))
-            self.assertEqual(store.load(),{'steps':115,'seconds':900})
+            with self.assertRaises(ValueError):
+                store.update_best(115, 900)
+            self.assertEqual(store.load(),{'steps':116,'seconds':400})
 
     def test_corruption_and_invalid_data_do_not_crash(self):
         with TemporaryDirectory() as td:
