@@ -44,7 +44,8 @@ from .generated_puzzles import difficulty_for_steps, practice_code, puzzle_from_
 from .hint import NextMove, next_move, format_hint
 from .motion import ANIMATION_DURATIONS_MS, MotionTrack
 from .records import RecordStore
-from .replay import InvalidReplay, classic_replay
+from .replay import InvalidReplay, ReplayEvidence, classic_replay
+from .replay_ui import ReplayDialog
 from .progress import InvalidProgress, Profile, ProgressConflict, ProgressStore
 from .profile_transfer import (
     ARCHIVE_SUFFIX, MAX_LABEL_LENGTH, ImportPreview, LocalProfilePreview, active_record_directory,
@@ -197,6 +198,7 @@ class BoardWidget(QWidget):
         self._board = QPixmap(str(ASSETS / "wood_board.jpg"))
         self.board_opacity = 100
         self.selection_plaque = None
+        self.compact_playback = False
         self._selected: set[int] = set()
         self.solution_hint: NextMove | None = None
         # 仅在主动选择目标时显示绿色完整棋子落点；移动成功后不再残留。
@@ -236,7 +238,8 @@ class BoardWidget(QWidget):
 
     def _layout(self) -> tuple[float, float, float]:
         # 棋盘主体为 4×5；保留上方标题和下方出口铭牌。
-        return board_layout(self.width(), self.height(), self.language)
+        return board_layout(self.width(), self.height(), self.language,
+                            reserve_selection=not self.compact_playback)
 
     def position_selection_plaque(self) -> None:
         plaque = self.selection_plaque
@@ -472,6 +475,14 @@ class BoardWidget(QWidget):
         while painter.fontMetrics().horizontalAdvance(name) > tag.width() - 7 and label_size > 8:
             label_size -= 1
             painter.setFont(font(label_size, True))
+        if self.compact_playback and painter.fontMetrics().horizontalAdvance(name) > tag.width() - 7:
+            if ' ' in name and PIECES[i].h > 1:
+                name = name.replace(' ', '\n', 1)
+            lines = name.splitlines()
+            while (max(painter.fontMetrics().horizontalAdvance(line) for line in lines) > tag.width() - 4
+                   or painter.fontMetrics().height()*len(lines) > tag.height()) and label_size > 5:
+                label_size -= 1
+                painter.setFont(font(label_size, True))
         painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, name)
         painter.setClipping(False)
         # 细致的金属内框（选中时发亮）
@@ -562,9 +573,18 @@ class BoardWidget(QWidget):
         painter.setFont(font(13 if self.language == 'en' else 15, True))
         title_key = self.title_key or ("board_title" if self.game.puzzle_id == "classic"
                                        else "puzzle_" + self.game.puzzle_id)
-        painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, tr(self.language, title_key))
+        title = tr(self.language, title_key)
+        if self.compact_playback:
+            size = painter.font().pointSize()
+            while painter.fontMetrics().horizontalAdvance(title) > title_rect.width()-4 and size > 8:
+                size -= 1
+                painter.setFont(font(size, True))
+        painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, title)
         # 底部出口：两格宽位置
         exit_rect = QRectF(x0+unit, y0+5*unit+12, 2*unit, 27)
+        if self.compact_playback:
+            extra = max(0, (145 - exit_rect.width()) / 2)
+            exit_rect.adjust(-extra, 0, extra, 0)
         painter.setBrush(c("#D4A15C"))
         painter.setPen(QPen(c("#72411F"),2))
         painter.drawRoundedRect(exit_rect,5,5)
@@ -2145,6 +2165,30 @@ class MainWindow(QMainWindow):
         header.setMaximumSectionSize(300)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         standard_layout.addWidget(standard_table)
+        standard_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        replay = QPushButton(t('replay_open'), standard_page)
+        replay.setObjectName('standardScoreReplay')
+        replay.setEnabled(False)
+
+        def selected_record():
+            row = standard_table.currentRow()
+            item = standard_table.item(row, 0)
+            return records[row] if item is not None and item.isSelected() else (None, None)
+
+        def update_replay():
+            _, best = selected_record()
+            replay.setEnabled(self._has_replay(best))
+
+        def open_replay():
+            spec, best = selected_record()
+            if spec is not None and self._has_replay(best):
+                title = (t('puzzle_' + spec.puzzle) + ' · ' + t('challenge_' + spec.mode)
+                         + ' · ' + t('challenge_unrestricted' if spec.mode == 'no_regret' else 'challenge_' + spec.difficulty))
+                self._open_score_replay(dialog, lambda: ChallengeRecords(self.record_directory, spec).load_replay(best), title)
+
+        standard_table.itemSelectionChanged.connect(update_replay)
+        replay.clicked.connect(open_replay)
+        standard_layout.addWidget(replay)
 
         def open_daily(index):
             if tabs.widget(index) is daily_page and daily_page.layout() is None:
@@ -2158,6 +2202,40 @@ class MainWindow(QMainWindow):
             self._exec_preferences_dialog(dialog)
         finally:
             dialog.deleteLater()
+
+    @staticmethod
+    def _has_replay(best: dict | None) -> bool:
+        return bool(best) and getattr(best, 'replay_status', None) == 'verified'
+
+    def _open_score_replay(self, parent, load_stages, title: str) -> None:
+        if self.challenge is not None or self._challenge_transition:
+            return
+        # Freeze the live clock without clearing the current hint or saving
+        # a temporary pause state. Include time spent validating long paths.
+        active_timers = [timer for timer in (self.timer, self._progress_timer)
+                         if timer is not None and timer.isActive()]
+        was_running = self.game.running
+        for timer in active_timers:
+            timer.stop()
+        if was_running:
+            self.game.toggle_pause()
+        try:
+            try:
+                dialog = ReplayDialog(parent, self.language, BoardWidget, load_stages(), title)
+            except (OSError, ValueError):
+                QMessageBox.warning(parent, tr(self.language, 'replay_open'),
+                                    tr(self.language, 'replay_unavailable'))
+                return
+            try:
+                dialog.exec()
+            finally:
+                dialog.deleteLater()
+        finally:
+            if was_running:
+                self.game.toggle_pause()
+            for timer in active_timers:
+                timer.start()
+            self._update_stats()
 
     def _score_evidence(self, best: dict | None) -> str:
         if not best:
@@ -2256,6 +2334,26 @@ class MainWindow(QMainWindow):
                 practice = QPushButton(t('daily_practice_open'), page)
                 practice.setEnabled(False)
                 practice.setToolTip(t('daily_practice_tooltip'))
+                replay = QPushButton(t('replay_open'), page)
+                replay.setObjectName('dailyScoreReplay')
+                replay.setEnabled(False)
+                page_size = 120
+                page_number = 0
+                visible_days = []
+                navigation = QWidget(page)
+                nav = QHBoxLayout(navigation)
+                nav.setContentsMargins(0, 0, 0, 0)
+                previous_page = QPushButton(t('history_previous_page'), navigation)
+                previous_page.setObjectName('dailyPreviousPage')
+                next_page = QPushButton(t('history_next_page'), navigation)
+                next_page.setObjectName('dailyNextPage')
+                page_label = QLabel(navigation)
+                page_label.setObjectName('dailyPageLabel')
+                page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                nav.addWidget(previous_page)
+                nav.addWidget(page_label, 1)
+                nav.addWidget(next_page)
+                layout.addWidget(navigation)
 
                 def selected_day() -> str | None:
                     item = table.item(table.currentRow(), 0)
@@ -2265,8 +2363,9 @@ class MainWindow(QMainWindow):
 
                 def update_practice() -> None:
                     day = selected_day()
-                    practice.setEnabled(day in rows and rows[day][1] is not None
-                                        and rows[day][0].day <= min(today, date.today()))
+                    usable = day in rows and rows[day][1] is not None and rows[day][0].day <= min(today, date.today())
+                    practice.setEnabled(usable)
+                    replay.setEnabled(usable and self._has_replay(rows[day][1]))
 
                 def open_practice() -> None:
                     day = selected_day()
@@ -2274,36 +2373,76 @@ class MainWindow(QMainWindow):
                             and rows[day][0].day <= min(today, date.today())):
                         self._open_practice(daily=rows[day][0], dialog_parent=page.window())
 
-                def refresh_rows() -> None:
-                    selected = selected_day()
-                    chosen_month = month.currentData()
-                    days = sorted((day for day in rows if not chosen_month or day[:7] == chosen_month),
-                                  reverse=order.currentData() == 'newest')
-                    future = sum(rows[day][0].day > today for day in days)
-                    unreadable = sum(rows[day][0].day <= today and rows[day][1] is None for day in days)
-                    valid = len(days) - future - unreadable
-                    with QSignalBlocker(table):
-                        table.clearSelection()
-                        table.setCurrentCell(-1, -1)
-                        table.clearContents()
-                        table.setRowCount(len(days))
-                        for row, day in enumerate(days):
-                            for col, value in enumerate(rows[day][2]):
-                                item = QTableWidgetItem(value)
-                                item.setToolTip(value)
-                                table.setItem(row, col, item)
-                        if selected in days:
-                            table.selectRow(days.index(selected))
-                    summary.setText(t('daily_history_count', valid=valid, unreadable=unreadable)
-                                    + (' · ' + t('daily_history_future_count', count=future) if future else ''))
+                def open_replay():
+                    day = selected_day()
+                    if (day in rows and self._has_replay(rows[day][1])
+                            and rows[day][0].day <= min(today, date.today())):
+                        spec, best, _values = rows[day]
+                        self._open_score_replay(page.window(),
+                                                lambda: ChallengeRecords(self.record_directory, spec).load_replay(best),
+                                                t('daily_date', date=day))
+
+                def show_page(selected=None):
+                    count = max(1, (len(visible_days) + page_size - 1) // page_size)
+                    days = visible_days[page_number*page_size:(page_number+1)*page_size]
+                    table.setUpdatesEnabled(False)
+                    try:
+                        with QSignalBlocker(table):
+                            table.clearSelection()
+                            table.setCurrentCell(-1, -1)
+                            table.clearContents()
+                            table.setRowCount(len(days))
+                            for row, day in enumerate(days):
+                                for col, value in enumerate(rows[day][2]):
+                                    item = QTableWidgetItem(value)
+                                    item.setToolTip(value)
+                                    table.setItem(row, col, item)
+                            if selected in days:
+                                table.selectRow(days.index(selected))
+                                table.scrollToItem(table.item(table.currentRow(), 0))
+                            else:
+                                table.scrollToTop()
+                    finally:
+                        table.setUpdatesEnabled(True)
+                    page_label.setText(t('history_page', page=page_number+1, total=count))
+                    previous_page.setEnabled(page_number > 0)
+                    next_page.setEnabled(page_number+1 < count)
+                    navigation.setVisible(count > 1)
                     empty.setVisible(not days)
                     update_practice()
 
+                def refresh_rows() -> None:
+                    nonlocal page_number, visible_days
+                    selected = selected_day()
+                    chosen_month = month.currentData()
+                    visible_days = sorted((day for day in rows if not chosen_month or day[:7] == chosen_month),
+                                          reverse=order.currentData() == 'newest')
+                    future = sum(rows[day][0].day > today for day in visible_days)
+                    unreadable = sum(rows[day][0].day <= today and rows[day][1] is None for day in visible_days)
+                    valid = len(visible_days) - future - unreadable
+                    summary.setText(t('daily_history_count', valid=valid, unreadable=unreadable)
+                                    + (' · ' + t('daily_history_future_count', count=future) if future else ''))
+                    page_number = visible_days.index(selected)//page_size if selected in visible_days else 0
+                    show_page(selected)
+
+                def change_page(offset):
+                    nonlocal page_number
+                    target = page_number + offset
+                    if 0 <= target*page_size < len(visible_days):
+                        page_number = target
+                        show_page()
+
                 table.itemSelectionChanged.connect(update_practice)
                 practice.clicked.connect(open_practice)
+                replay.clicked.connect(open_replay)
+                previous_page.clicked.connect(lambda: change_page(-1))
+                next_page.clicked.connect(lambda: change_page(1))
                 month.currentIndexChanged.connect(refresh_rows)
                 order.currentIndexChanged.connect(refresh_rows)
-                layout.addWidget(practice)
+                actions = QHBoxLayout()
+                actions.addWidget(practice)
+                actions.addWidget(replay)
+                layout.addLayout(actions)
                 refresh_rows()
                 return
             message = QLabel(t('daily_history_empty'), page)
@@ -2954,6 +3093,17 @@ class MainWindow(QMainWindow):
             body.setTextFormat(Qt.TextFormat.PlainText)
             wrap_to_available_width(body)
             column.addWidget(body)
+            if best:
+                replay = QPushButton(t('replay_open'), card)
+                replay.setObjectName('classicReplay_' + puzzle.id)
+                path = self.profile.best_replays.get(puzzle.id)
+                score = self.profile.best_scores.get(puzzle.id)
+                replay.setEnabled(bool(path and score))
+                if path and score:
+                    evidence = ReplayEvidence(puzzle, path, score['steps'], score['seconds']*1000)
+                    replay.clicked.connect(lambda checked=False, e=evidence, name=t('puzzle_' + puzzle_id):
+                                           self._open_score_replay(dialog, lambda: (e,), name))
+                column.addWidget(replay)
             rows.addWidget(card)
         rows.addStretch()
         scroll.setWidget(content)
@@ -3071,16 +3221,36 @@ class MainWindow(QMainWindow):
         best_label = QLabel()
         wrap_to_available_width(best_label)
         layout.addWidget(best_label)
+        replay = QPushButton(t('replay_open'), dialog)
+        replay.setObjectName('campaignScoreReplay')
+        layout.addWidget(replay)
+        selected = None
+
         def update_best(_index=0):
+            nonlocal selected
+            selected = None
+            replay.setEnabled(False)
             try:
-                best = CampaignRecords(self.record_directory, difficulty.currentData()).load()
+                store = CampaignRecords(self.record_directory, difficulty.currentData())
+                best = store.load()
                 ms = best.get('milliseconds', 0)
                 text = t('challenge_best', steps=best['steps'], time=f'{self._challenge_time(ms//1000)}.{ms%1000:03}') if best else t('challenge_no_best')
                 if best:
                     text += '\n' + self._score_evidence(best)
+                if self._has_replay(best):
+                    selected = store, best
+                    replay.setEnabled(True)
             except (OSError, ValueError):
                 text = t('challenge_read_error')
             best_label.setText(text)
+
+        def open_replay():
+            if selected is not None:
+                store, best = selected
+                self._open_score_replay(dialog, lambda: store.load_replay(best),
+                                        t('campaign_title') + ' · ' + t('challenge_' + store.difficulty))
+
+        replay.clicked.connect(open_replay)
         difficulty.currentIndexChanged.connect(update_best)
         update_best()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dialog)
