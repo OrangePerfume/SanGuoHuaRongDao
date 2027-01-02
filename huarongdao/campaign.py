@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 import time
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import tempfile
 
 from .storage_io import open_regular_file, regular_or_missing
 from .challenge import ChallengeSession, ChallengeSpec, ChallengeResult, DIFFICULTIES, stars_for
-from .replay import ScoreSummary, verify_replay
+from .replay import ReplayEvidence, ScoreSummary, verify_replay
 
 CAMPAIGN_VERSION = 1  # Rule version / filename, unchanged.
 REPLAY_SCHEMA = 2
@@ -142,14 +143,31 @@ class CampaignRecords:
         return self._parse(self._read_raw())
 
     def _parse(self, raw):
+        return self._parse_with_data(raw)[0]
+
+    def _parse_with_data(self, raw: bytes | None):
         if raw is None:
-            return {}
+            return {}, None
         if len(raw) > 4096:
             raise ValueError('Campaign file too large')
         try:
-            return self._validate(json.loads(raw.decode('utf-8'), object_pairs_hook=self._unique))
+            data = json.loads(raw.decode('utf-8'), object_pairs_hook=self._unique)
+            best = self._validate(data)
+            best.source_digest = hashlib.sha256(raw).digest()
+            return best, data
         except (ValueError, RecursionError) as exc:
             raise ValueError('Invalid campaign record') from exc
+
+    def load_replay(self, expected: ScoreSummary) -> tuple[ReplayEvidence, ...]:
+        """Re-read the selected snapshot. Never play a replaced record."""
+        best, data = self._parse_with_data(self._read_raw())
+        if (not best or best.replay_status != 'verified'
+                or not isinstance(expected, ScoreSummary)
+                or best.source_digest != expected.source_digest or best != expected):
+            raise ValueError('Selected record unavailable or changed')
+        return tuple(ReplayEvidence(ChallengeSpec(stage['puzzle'], 'dual', self.difficulty).layout,
+                                    stage['replay'], stage['steps'], stage['milliseconds'], single_cell=True)
+                     for stage in data['stages'])
 
     def save_success(self, run):
         if not isinstance(run, CampaignSession) or run.poll() != CampaignStatus.SUCCESS or run.result.difficulty != self.difficulty:

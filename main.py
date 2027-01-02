@@ -234,6 +234,32 @@ def smoke_test() -> int:
             restored = ProgressStore(Path(td) / 'progress.json').load(GameModel())
             if 'first_arrival' not in restored.best_replays:
                 raise RuntimeError('Classic replay evidence was not persisted')
+            from huarongdao.gui import BoardWidget
+            from huarongdao.replay import ReplayEvidence
+            from huarongdao.replay_ui import ReplayDialog
+            best = restored.best_scores['first_arrival']
+            stages = (ReplayEvidence(PUZZLES['first_arrival'], restored.best_replays['first_arrival'],
+                                     best['steps'], best['seconds']*1000),)
+            original = {p: p.read_bytes() for p in Path(td).glob('*.json')}
+            for evidence in (stages, campaign_store.load_replay(campaign_store.load())):
+                playback = ReplayDialog(window, window.language, BoardWidget, evidence, 'Smoke')
+                try:
+                    playback.show()
+                    app.processEvents()
+                    for index, stage in enumerate(evidence):
+                        playback.stage_combo.setCurrentIndex(index)
+                        playback.seek.setValue(playback.seek.maximum())
+                        if (not playback.game.finished or playback.game.steps != stage.steps
+                                or playback.board.win_banner_visible or playback.grab().isNull()):
+                            raise RuntimeError('Visual replay failed')
+                    playback.play.click()
+                    playback.reject()
+                    if playback.timer.isActive():
+                        raise RuntimeError('Playback timer was not stopped')
+                finally:
+                    delete(playback)
+            if {p: p.read_bytes() for p in Path(td).glob('*.json')} != original:
+                raise RuntimeError('Visual replay modified saved records')
             window.close()
         return 0
     finally:

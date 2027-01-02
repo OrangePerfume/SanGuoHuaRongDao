@@ -118,6 +118,7 @@ jobs:
           name: SanGuoHuaRongDao-${{ env.RELEASE_TAG }}-win-x64
           path: SanGuoHuaRongDao-${{ env.RELEASE_TAG }}-win-x64.zip
           if-no-files-found: error
+          retention-days: 1
           overwrite: true
   publish-release:
     needs: [resolve-tag, build-and-release]

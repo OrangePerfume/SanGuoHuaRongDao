@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import binascii
 from functools import lru_cache
+from dataclasses import dataclass
 
 from .core import BOARD_W, BOARD_H, PIECES, shifted_group, won, valid
 from .puzzles import PUZZLES, Puzzle
@@ -25,6 +26,7 @@ class ScoreSummary(dict):
     def __init__(self, score: dict, replay_status: str):
         super().__init__(score)
         self.replay_status = replay_status
+        self.source_digest: bytes | None = None
 
 
 def encode_action(indices: tuple[int, ...], dx: int, dy: int, count: int = 1) -> bytes:
@@ -55,8 +57,24 @@ def _decode(raw: bytes, single_cell: bool):
         yield indices, *DIRECTIONS[(word >> 10) & 3], count
 
 
-@lru_cache(maxsize=32)
-def _replayed_steps(layout: Puzzle, text: str, single_cell: bool) -> int:
+@dataclass(frozen=True, slots=True)
+class ReplayEvidence:
+    layout: Puzzle
+    text: str
+    steps: int
+    milliseconds: int
+    single_cell: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayFrame:
+    positions: tuple[int, ...]
+    steps: int
+
+
+def _replayed_steps_uncached(layout: Puzzle, text: str, single_cell: bool,
+                             frames: list[ReplayFrame] | None = None) -> int:
+    """Use the same legality checks with or without a visible timeline."""
     try:
         raw = base64.b64decode(text, validate=True)
     except (ValueError, binascii.Error) as exc:
@@ -64,6 +82,8 @@ def _replayed_steps(layout: Puzzle, text: str, single_cell: bool) -> int:
     if encode_replay(raw) != text:
         raise InvalidReplay('Non-canonical replay')
     board, steps = layout.positions, 0
+    if frames is not None:
+        frames.append(ReplayFrame(board, steps))
     for indices, dx, dy, count in _decode(raw, single_cell):
         for _ in range(count):
             if won(board):
@@ -73,17 +93,40 @@ def _replayed_steps(layout: Puzzle, text: str, single_cell: bool) -> int:
                 raise InvalidReplay('Illegal replay move')
             board = after
             steps += len(indices)
+        if frames is not None:
+            frames.append(ReplayFrame(board, steps))
     if not won(board):
         raise InvalidReplay('Replay does not reach the goal')
     return steps
 
 
-def verify_replay(layout: Puzzle, text: object, steps: int, *, single_cell: bool = False) -> None:
+@lru_cache(maxsize=32)
+def _replayed_steps(layout: Puzzle, text: str, single_cell: bool) -> int:
+    return _replayed_steps_uncached(layout, text, single_cell)
+
+
+def _validate_evidence(layout: Puzzle, text: object, steps: int) -> None:
     if (type(text) is not str or not 0 < len(text) <= MAX_REPLAY_TEXT
             or type(steps) is not int or steps < layout.minimum_steps):
         raise InvalidReplay('Invalid replay evidence')
+
+
+def verify_replay(layout: Puzzle, text: object, steps: int, *, single_cell: bool = False) -> None:
+    _validate_evidence(layout, text, steps)
     if _replayed_steps(layout, text, single_cell) != steps:
         raise InvalidReplay('Replay step total differs from score')
+
+
+def build_timeline(evidence: ReplayEvidence) -> tuple[ReplayFrame, ...]:
+    """One frame per action plus the opening. Only materialize the selected score."""
+    _validate_evidence(evidence.layout, evidence.text, evidence.steps)
+    if type(evidence.milliseconds) is not int or evidence.milliseconds < 0:
+        raise InvalidReplay('Invalid recorded time')
+    frames = []
+    steps = _replayed_steps_uncached(evidence.layout, evidence.text, evidence.single_cell, frames)
+    if steps != evidence.steps:
+        raise InvalidReplay('Replay step total differs from score')
+    return tuple(frames)
 
 
 def classic_replay(game) -> str:

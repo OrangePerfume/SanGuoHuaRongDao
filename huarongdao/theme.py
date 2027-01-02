@@ -16,9 +16,9 @@ def normalize_board_opacity(value: object) -> int:
     except (TypeError, ValueError, OverflowError):
         return 100
 
-def board_layout(width: int, height: int, language: str) -> tuple[float, float, float]:
+def board_layout(width: int, height: int, language: str, *, reserve_selection: bool = True) -> tuple[float, float, float]:
     """Keep the board and its adjacent plaque in the same coordinate system."""
-    reserve = 118 if language == 'en' else 86
+    reserve = (118 if language == 'en' else 86) if reserve_selection else 0
     unit = max(40.0, min((width - reserve - 70) / 4, (height - 124) / 5))
     return (width - reserve - 4 * unit) / 2, (height - 5 * unit) / 2 + 6, unit
 

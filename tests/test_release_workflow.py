@@ -28,6 +28,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                         self.content.index('name: Create or update versioned GitHub Release'))
         self.assertIn('actions/upload-artifact@v4', self.content)
         self.assertIn('if-no-files-found: error', self.content)
+        self.assertRegex(self.content, r'(?m)^ +retention-days: 1$')
         self.assertIn('tools/run_tests.py --require-qt', self.content)
         self.assertNotIn('continue-on-error: true', self.content)
 

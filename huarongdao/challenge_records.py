@@ -1,6 +1,7 @@
 """Bounded, atomic, separately ranked challenge best results (single writer)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import tempfile
 from .storage_io import open_regular_file, regular_or_missing
 from .challenge import ChallengeSession, ChallengeSpec, ChallengeStatus, DailyChallengeSpec, stars_for
 from .core import won
-from .replay import MAX_REPLAY_ACTIONS, ScoreSummary, verify_replay
+from .replay import MAX_REPLAY_ACTIONS, ReplayEvidence, ScoreSummary, verify_replay
 
 LEGACY_MAX_BYTES = 4096
 MAX_BYTES = 64 * 1024
@@ -87,15 +88,20 @@ class ChallengeRecords:
         return self._parse(self._read_raw())
 
     def _parse(self, raw: bytes | None) -> dict[str, int]:
+        return self._parse_with_data(raw)[0]
+
+    def _parse_with_data(self, raw: bytes | None):
         if raw is None:
-            return {}
+            return {}, None
         if len(raw) > MAX_BYTES:
             raise InvalidChallengeRecord('Challenge record too large')
         try:
             data = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields)
             if isinstance(data, dict) and data.get('schema') == 2 and len(raw) > LEGACY_MAX_BYTES:
                 raise InvalidChallengeRecord('Legacy record too large')
-            return self._validate(data)
+            best = self._validate(data)
+            best.source_digest = hashlib.sha256(raw).digest()
+            return best, data
         except (ValueError, UnicodeError, RecursionError) as exc:
             raise InvalidChallengeRecord('Invalid challenge record') from exc
 
@@ -104,6 +110,16 @@ class ChallengeRecords:
         if self.spec.mode == 'dual':
             return (-stars_for(self.spec, steps, ms), steps, ms)
         return (ms, steps) if self.spec.mode == 'time' else (steps, ms)
+
+    def load_replay(self, expected: ScoreSummary) -> tuple[ReplayEvidence, ...]:
+        """Re-read the selected snapshot. Never play a replaced record."""
+        best, data = self._parse_with_data(self._read_raw())
+        if (not best or best.replay_status != 'verified'
+                or not isinstance(expected, ScoreSummary)
+                or best.source_digest != expected.source_digest or best != expected):
+            raise ValueError('Selected record unavailable or changed')
+        return (ReplayEvidence(self.spec.layout, data['replay'], best['steps'],
+                               best['milliseconds'], single_cell=True),)
 
     def save_success(self, session: ChallengeSession) -> bool:
         if not isinstance(session, ChallengeSession):
